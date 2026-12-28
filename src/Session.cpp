@@ -438,9 +438,8 @@ namespace gro {
         m_live = {};
         cpu::setActive(m_overlay);
         if (!m_overlay) return;
-        m_label = CCLabelBMFont::create("...", "chatFont.fnt");
+        m_label = CCLabelBMFont::create("", "chatFont.fnt");
         m_label->setAnchorPoint({ 0, 1 });
-        m_label->setScale(0.45f);
         OverlayManager::get()->addChild(m_label);
     }
 
@@ -487,8 +486,10 @@ namespace gro {
             }
         }
         m_label->setString(text.c_str());
-        // 왼쪽 위 구석은 다른 모드가 FPS를 적는 자리라서 한 줄 비워 둔다
-        m_label->setPosition({ 4, CCDirector::get()->getWinSize().height - 16 });
+        // 왼쪽 위 구석은 다른 모드가 FPS를 적는 자리라서 한 줄 비워 둔다. 길어지면 화면에 들어가게 줄인다.
+        auto top = CCDirector::get()->getWinSize().height - 16;
+        m_label->setPosition({ 4, top });
+        m_label->setScale(std::min(0.45f, top / m_label->getContentSize().height));
         m_live = {};
     }
 }

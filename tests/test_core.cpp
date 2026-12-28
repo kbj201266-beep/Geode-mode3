@@ -1,7 +1,9 @@
-// 게임 없이 돌릴 수 있는 부분(통계 계산, 스코프 타이머)의 검증.
+// 게임 없이 돌릴 수 있는 부분(통계 계산, 스코프 타이머, 정렬, 스레드 풀 등)의 검증.
+// g++ -std=c++23 -O2 tests/test_core.cpp -pthread -o test_core && ./test_core
 #include "../src/AbTuner.hpp"
 #include "../src/BatchSort.hpp"
 #include "../src/FrameStats.hpp"
+#include "../src/Lookahead.hpp"
 #include "../src/Profiler.hpp"
 #include "../src/QuadCull.hpp"
 #include "../src/WorkerPool.hpp"
@@ -238,5 +240,60 @@ int main() {
             return cull::collapsed(q) || cull::transparent(q, cull::Blend::AlphaScaled) || frustum.outside(q);
         });
         std::printf("     쿼드 하나 검사(이 컴퓨터): 하나씩 %.1f ns, SIMD %.1f ns\n", slow, time(invisible));
+    }
+
+    // 앞서 알리기: 모든 원소를 처리하기 전에 한 번씩만 알리고, 목록 밖은 읽지 않는다
+    {
+        struct List {
+            unsigned num;
+            int** arr;
+        };
+        using Ahead = Lookahead<List>;
+        auto run = [](unsigned count, unsigned skipEvery, unsigned newCount) {
+            std::vector<int> values(count);
+            std::vector<int*> items(count); // 크기를 딱 맞춰 넘겨 읽으면 AddressSanitizer가 찾는다
+            for (unsigned i = 0; i < count; ++i) items[i] = &values[i];
+            List list { count, items.data() };
+            Ahead ahead;
+            unsigned at = 0, farthest = 0;
+            bool inTime = true;
+            auto touch = [&](int* item) {
+                ++*item;
+                farthest = std::max(farthest, static_cast<unsigned>(item - values.data()) - at);
+            };
+            ahead.begin(&list, touch);
+            for (; at < list.num; ++at) {
+                if (at == count / 2) list.num = newCount; // 처리 도중에 줄어든 경우
+                if (at >= list.num) break;
+                if (skipEvery && at % skipEvery == 0) continue;
+                inTime = inTime && values[at] == 1;
+                ahead.visit(&values[at], touch);
+            }
+            bool once = std::ranges::all_of(values, [](int v) { return v <= 1; });
+            ahead.end();
+            return once && inTime && farthest <= Ahead::kDistance + 1 && !ahead.active();
+        };
+        bool right = true;
+        for (unsigned count : { 0u, 1u, 3u, 7u, 8u, 9u, 40u, 1000u }) {
+            for (unsigned skip : { 0u, 2u, 3u, 5u }) right = right && run(count, skip, count) && run(count, skip, count / 2);
+        }
+        check(right, "처리할 원소를 앞서 한 번씩 알림");
+
+        std::vector<int> values(100);
+        std::vector<int*> items;
+        for (auto& v : values) items.push_back(&v);
+        List list { 100, items.data() };
+        Ahead ahead;
+        int stranger = 0, told = 0;
+        auto touch = [&](int*) { ++told; };
+        ahead.begin(&list, touch);
+        int first = told;
+        ahead.visit(&stranger, touch);
+        ahead.visit(items[Ahead::kSearch], touch); // 너무 멀면 다른 목록의 원소로 본다
+        check(first == Ahead::kDistance && told == first, "목록에 없는 원소는 무시");
+        ahead.visit(items[Ahead::kSearch - 1], touch);
+        check(told == first + int(Ahead::kDistance), "건너뛴 원소는 알리지 않고 따라감");
+        ahead.visit(items[3], touch);
+        check(told == first + int(Ahead::kDistance), "이미 지나간 원소는 무시");
     }
 }

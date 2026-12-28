@@ -9,6 +9,8 @@
 #include "BatchSort.hpp"
 #include "CrashFlag.hpp"
 #include "LastExit.hpp"
+#include "ModHooks.hpp"
+#include "Moves.hpp"
 #include "Quality.hpp"
 #include "Session.hpp"
 #include "WorkerPool.hpp"
@@ -47,9 +49,7 @@ namespace {
 #endif
 
     // 설정은 게임을 켤 때 한 번 읽는다. 꺼져 있으면 훅 자체를 설치하지 않는다.
-    bool setting(char const* key) {
-        return Mod::get()->getSettingValue<bool>("optimize") && Mod::get()->getSettingValue<bool>(key);
-    }
+    using opt::setting;
     bool cullEnabled() { static bool const v = setting("opt-cull"); return v; }
     bool streamEnabled() { static bool const v = setting("opt-stream"); return v; }
     bool multicoreEnabled() { static bool const v = setting("opt-multicore"); return v; }
@@ -71,7 +71,7 @@ namespace {
     // 레벨에서 게임이 튕기면 다음 실행부터 의심스러운 기능을 단계적으로 끈다
     enum CrashStage : int {
         AllOn = 0,
-        GameDataOff = 1, // 게임의 데이터를 만지는 기능(여러 코어, 정렬)을 끔
+        GameDataOff = 1, // 게임의 데이터나 코드를 만지는 기능(여러 코어, 정렬, 모드 훅, 움직이는 오브젝트)을 끔
         AllOff = 2,      // 그리기에 관여하는 기능을 모두 끔
     };
     int s_crashStage = AllOn;
@@ -386,8 +386,8 @@ namespace {
         else if (exit->kind == Kind::Crash) {
             if (s_crashStage == AllOn) {
                 setCrashStage(GameDataOff);
-                text = "The game <cr>crashed</c> in a level.\n<cy>Multi-Core Sprites</c> and <cy>Faster Layer Sorting</c> "
-                       "are now off.";
+                text = "The game <cr>crashed</c> in a level.\n<cy>Multi-Core Sprites</c>, <cy>Faster Layer Sorting</c>, "
+                       "<cy>Faster Mod Hooks</c> and <cy>Faster Moving Objects</c> are now off.";
             }
             else if (s_crashStage == GameDataOff) {
                 setCrashStage(AllOff);
@@ -407,6 +407,12 @@ namespace {
 }
 
 namespace gro::opt {
+    bool setting(char const* key) {
+        return Mod::get()->getSettingValue<bool>("optimize") && Mod::get()->getSettingValue<bool>(key);
+    }
+
+    bool crashed() { return s_crashStage >= GameDataOff; }
+
     void onGameLoaded() {
         if (!Mod::get()->getSettingValue<bool>("optimize")) return;
 
@@ -421,13 +427,14 @@ namespace gro::opt {
         if (s_crashStage >= AllOff) quality::disable("off after a crash");
 
         // 설정을 껐다 켜면 처음부터 다시 시도한다
-        for (auto key : { "optimize", "opt-multicore" }) {
+        for (auto key : { "optimize", "opt-multicore", "opt-hooks", "opt-moves" }) {
             listenForSettingChanges<bool>(key, [](bool) {
                 s_crashFlag.set(CrashFlag::Idle);
                 setCrashStage(AllOn);
             });
         }
 
+        hooks::onGameLoaded();
         if (!multicoreEnabled()) return;
 
         // 다른 모드가 이 함수들을 후킹하면 그 모드의 코드가 여러 스레드에서 동시에 돌게 된다
@@ -455,6 +462,8 @@ namespace gro::opt {
         for (auto& tuner : s_multicore) tuner.restart();
         for (auto& [atlas, state] : s_atlases) state.freeCopy();
         s_total = {};
+        hooks::onLevelLoaded();
+        moves::onLevelLoaded();
     }
 
     void endFrame() {
@@ -474,11 +483,13 @@ namespace gro::opt {
         // "small"은 Windows 헤더가 char로 바꿔 버리는 단어라 변수 이름으로 쓸 수 없다
         auto& [few, many] = s_multicore;
         bool multicore = multicoreEnabled() && s_multicoreBlocked.empty();
-        if (streamEnabled()) s_stream.endFrame(!few.probing() && !many.probing());
+        moves::endFrame(!s_stream.probing() && !few.probing() && !many.probing());
+        if (streamEnabled()) s_stream.endFrame(!moves::probing() && !few.probing() && !many.probing());
         if (multicore) {
-            many.endFrame(!s_stream.probing() && !few.probing());
-            few.endFrame(!s_stream.probing() && !many.probing());
+            many.endFrame(!moves::probing() && !s_stream.probing() && !few.probing());
+            few.endFrame(!moves::probing() && !s_stream.probing() && !many.probing());
         }
+        hooks::onFrame();
     }
 
     void reportWork([[maybe_unused]] double cpuMs) {
@@ -496,7 +507,7 @@ namespace gro::opt {
 
     bool anyEnabled() {
         return cullEnabled() || streamEnabled() || multicoreEnabled() || sortEnabled() || threadsEnabled()
-            || perfHintEnabled();
+            || perfHintEnabled() || hooks::enabled() || moves::enabled();
     }
 
     matjson::Value toJson() {
@@ -528,6 +539,8 @@ namespace gro::opt {
         sort["enabled"] = sortEnabled();
         sort["sorts"] = static_cast<double>(s_total.sorts) / n;
         out["fast_sort"] = sort;
+        out["mod_hooks"] = hooks::toJson();
+        out["moving_objects"] = moves::toJson();
         out["crash_stage"] = s_crashStage;
 #ifdef GEODE_IS_ANDROID
         out["fast_cores"] = threadsEnabled() ? static_cast<int>(android::fastCores().size()) : 0;
@@ -565,6 +578,7 @@ namespace gro::opt {
                 state(multicoreEnabled(), s_multicore[1])
             );
         }
+        out += hooks::summary() + moves::summary();
         if (s_crashStage != AllOn) {
             out += s_crashStage >= AllOff ? "drawing changes are off after a crash\n" : "safe mode after a crash\n";
         }

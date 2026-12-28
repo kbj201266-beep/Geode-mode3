@@ -192,6 +192,41 @@ static void testSampling() {
     check(sampler.dropped() > before && profile.samples() > 1000, "full buffer");
 }
 
+// 훅 때문에 쓴 시간만 그 함수에 매긴다. 호출자 쪽 주소는 호출 명령 다음을 가리킨다.
+static void testHookShare() {
+    CpuProfile profile(addressOf(&leafWork));
+    std::uintptr_t const handlerA = 0x1000, handlerB = 0x2000; // 어떤 라이브러리에도 속하지 않는 주소
+    profile.setHooks({ { handlerB, handlerB + 0x100, "B" }, { handlerA, handlerA + 0x100, "A" } });
+    std::uintptr_t const game = addressOf(&gameLoop) + 4, mod = addressOf(&std::fopen) + 4;
+    auto add = [&](std::vector<std::uintptr_t> frames) { profile.add(frames, 0); };
+    auto counts = [&] {
+        std::string out;
+        for (auto const& h : profile.byHook()) out += h.name + std::to_string(h.count) + " ";
+        return out + std::to_string(profile.hookSamples());
+    };
+
+    add({ mod, game, game });           // 훅과 상관없는 라이브러리
+    add({ game, mod, handlerA + 8, game }); // 모드가 부른 게임 함수는 게임의 시간이다
+    add({ handlerA + 0x100, game, game }); // 처리기 바로 다음 주소
+    check(counts() == "0", "time without hooks");
+
+    add({ handlerA + 4, game, game });           // 처리기 자신
+    add({ mod, 0, handlerA + 0x100, game });     // 처리기의 마지막 명령이 부른 모드 코드
+    add({ mod, mod, mod, handlerB + 8, game });  // 모드 코드 여러 단계
+    add({ mod, mod, handlerB + 8, mod, handlerA + 8, game }); // 겹쳐 있으면 안쪽 것
+    add({ mod, handlerB, game, handlerB + 8, game }); // 처리기로 돌아가는 주소가 아님
+    add({ handlerB + 0xfc, 0, game });
+    check(counts() == "B3 A2 5", "time of hooks");
+    check(profile.samples() == 9, "all samples counted");
+    profile.clear();
+    check(counts() == "0", "hook times cleared");
+    add({ handlerA, game, game });
+    check(counts() == "A1 1", "hooks kept after clearing");
+    profile.setHooks({});
+    add({ handlerA, game, game });
+    check(counts() == "0", "hooks removed");
+}
+
 // clang이 만든 코드. 주소 0x10000에 있다고 보고 읽는다.
 static void testReferences() {
     std::uint32_t const code[] = {
@@ -286,6 +321,7 @@ int main() {
     testNames();
     testSymbols();
     testSampling();
+    testHookShare();
     testReferences();
     testDump();
     std::printf("%d passed, %d failed\n", s_passed, s_failed);

@@ -5,6 +5,7 @@
 #include "AndroidSystem.hpp"
 #include "CodeDump.hpp"
 #include "CpuProfile.hpp"
+#include "ModHooks.hpp"
 #include "Optimizer.hpp"
 #include "Quality.hpp"
 #include "Sampler.hpp"
@@ -81,6 +82,9 @@ namespace gro::cpu {
         void clear() {
             collect();
             s_profile->clear();
+            std::vector<CpuProfile::Hook> hooked;
+            for (auto& h : hooks::list()) hooked.push_back({ h.begin, h.end, fmt::format("{} ({})", h.function, h.mods) });
+            s_profile->setHooks(std::move(hooked));
             s_totals = {};
             s_lastLevelTime = 0;
             s_savedSamples = 0;
@@ -244,6 +248,12 @@ namespace gro::cpu {
                 if (mod->isLoaded()) out += fmt::format(" {} {}", mod->getID(), mod->getVersion().toVString());
             }
             out += '\n';
+            fmt::format_to(
+                std::back_inserter(out), "\n[hooks]\n{:6.2f}% all\n", s_profile->percent(s_profile->hookSamples())
+            );
+            for (auto const& h : s_profile->byHook()) {
+                fmt::format_to(std::back_inserter(out), "{:6.2f}% {}\n", s_profile->percent(h.count), h.name);
+            }
             writeRows(out, "self", s_profile->bySelf());
             writeRows(out, "total", s_profile->byTotal());
             out += "\n[tree: total self]\n" + s_profile->tree(0.1);
@@ -331,6 +341,14 @@ namespace gro::cpu {
         for (auto r : s_profile->bySelf()) {
             fmt::format_to(put, "{:3.0f}% {}\n", s_profile->percent(r.count), s_profile->symbols().name(r.function));
             if (++lines == 8) break;
+        }
+        if (s_profile->hookSamples()) {
+            fmt::format_to(put, "changes made by mods: {:.0f}%\n", s_profile->percent(s_profile->hookSamples()));
+            lines = 0;
+            for (auto const& h : s_profile->byHook()) {
+                if (s_profile->percent(h.count) < 0.5 || ++lines > 4) break;
+                fmt::format_to(put, "{:3.0f}% {}\n", s_profile->percent(h.count), h.name);
+            }
         }
         return out;
     }

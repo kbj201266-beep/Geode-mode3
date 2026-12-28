@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <iterator>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -24,8 +26,22 @@ namespace gro {
             std::uint32_t count;
         };
 
+        // 훅이 걸린 게임 함수 하나. begin~end는 훅 처리기의 코드가 있는 구간이다.
+        struct Hook {
+            std::uintptr_t begin, end;
+            std::string name;
+            std::uint32_t count = 0;
+        };
+
         // gameAddress: 게임 라이브러리 안의 아무 주소
         explicit CpuProfile(std::uintptr_t gameAddress) : m_symbols(gameAddress) { clear(); }
+
+        // 구간은 서로 겹치지 않아야 한다
+        void setHooks(std::vector<Hook> hooks) {
+            m_hooks = std::move(hooks);
+            std::ranges::sort(m_hooks, {}, &Hook::begin);
+            m_hookSamples = 0;
+        }
 
         void clear() {
             m_nodes.assign(1, {});
@@ -34,11 +50,14 @@ namespace gro {
             m_leaves.clear();
             m_cpus = {};
             m_samples = 0;
+            for (auto& hook : m_hooks) hook.count = 0;
+            m_hookSamples = 0;
         }
 
         // frames: Sampler::drain이 주는 형식
         void add(std::span<std::uintptr_t const> frames, int cpu) {
             if (frames.empty()) return;
+            addHook(frames);
             m_stack.clear();
             int leaf = m_symbols.find(frames[0]);
             if (leaf) m_stack.push_back(leaf);
@@ -92,6 +111,15 @@ namespace gro {
         // 그 함수가 부른 함수들까지 포함해 많은 순서
         std::vector<Row> byTotal() const { return rows(&Totals::total); }
 
+        // 모드의 코드나 훅을 거치는 데 든 시간. 훅이 걸린 함수별로 많은 순서
+        std::vector<Hook> byHook() const {
+            std::vector<Hook> out;
+            std::ranges::copy_if(m_hooks, std::back_inserter(out), [](Hook const& h) { return h.count > 0; });
+            std::ranges::stable_sort(out, std::greater {}, &Hook::count);
+            return out;
+        }
+        std::uint32_t hookSamples() const { return m_hookSamples; }
+
         // 게임 함수 안에서 표본이 찍힌 주소와 횟수
         std::unordered_map<std::uintptr_t, std::uint32_t> const& leaves() const { return m_leaves; }
 
@@ -115,6 +143,20 @@ namespace gro {
 
         // 되돌아갈 주소는 호출 명령 다음을 가리키므로 호출 명령 쪽으로 옮긴다
         static std::uintptr_t callSite(std::uintptr_t back) { return back ? back - 1 : 0; }
+
+        // 안쪽부터 보아 게임 코드보다 훅 처리기를 먼저 만나면, 그 함수에 걸린 훅 때문에 쓴 시간이다
+        void addHook(std::span<std::uintptr_t const> frames) {
+            for (std::size_t i = 0; i < frames.size() && !m_hooks.empty(); ++i) {
+                auto at = i ? callSite(frames[i]) : frames[0];
+                auto next = std::ranges::upper_bound(m_hooks, at, {}, &Hook::begin);
+                if (next != m_hooks.begin() && at < (next - 1)->end) {
+                    ++(next - 1)->count;
+                    ++m_hookSamples;
+                    return;
+                }
+                if (m_symbols.inMainModule(m_symbols.find(at))) return;
+            }
+        }
 
         int child(int parent, int function) {
             auto key = static_cast<std::uint64_t>(parent) << 32 | static_cast<std::uint32_t>(function);
@@ -162,8 +204,10 @@ namespace gro {
         std::unordered_map<std::uint64_t, int> m_children;
         std::unordered_map<int, Totals> m_functions;
         std::unordered_map<std::uintptr_t, std::uint32_t> m_leaves;
+        std::vector<Hook> m_hooks; // 주소순
         std::array<std::uint32_t, 32> m_cpus {};
         std::uint64_t m_samples = 0;
+        std::uint32_t m_hookSamples = 0;
         std::vector<int> m_stack; // 안쪽 함수부터
     };
 }

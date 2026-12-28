@@ -38,4 +38,6 @@ opt     | all     | cocos2d::CCSpriteBatchNode    | virtual void sortAllChildren
 opt     | all     | cocos2d::CCSprite             | virtual void draw()
 opt     | all     | cocos2d::CCParticleSystemQuad | virtual void postStep()
 opt     | all     | cocos2d::CCParticleSystemQuad | virtual void draw()
+opt     | android | GJBaseGameLayer               | void moveObjects(cocos2d::CCArray* objects, double dx, double dy, bool lockPlayerY)
+opt     | android | GJBaseGameLayer               | virtual void updateObjectSection(GameObject* object)
 quality | all     | cocos2d::CCParticleSystem     | virtual void update(float)

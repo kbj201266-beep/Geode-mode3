@@ -4,9 +4,9 @@ Geometry Dash 2.2091 (Windows 64비트, 안드로이드 32/64비트) / Geode v6.
 스프라이트 전송 비용을 줄이는 최적화와, 효과를 직접 확인할 수 있는 프로파일러·벤치마크가 들어 있습니다.
 물리, 판정, 입력, TPS는 바꾸지 않습니다.
 
-> **현재 상태:** 안드로이드 폰에서 v0.6.0으로 Amethyst를 95초 동안 잰 결과는 평균 28 FPS(프레임당 11~94ms)이고,
-> 거의 항상 GPU가 아니라 CPU가 늦었습니다. 이 모드가 다루는 그리기 준비는 프레임의 **4% 정도**(36ms 중 1.4ms)여서
-> 이 레벨에서는 FPS가 눈에 띄게 오르지 않습니다. 나머지 시간을 어느 함수가 쓰는지는 아직 모르며, v0.8.0은 그것을 찾는 버전입니다.
+> **현재 상태:** 안드로이드 폰에서 v0.8.0으로 Amethyst를 재 보니 가장 무거운 구간이 16 FPS(프레임당 64.5ms)였고 대부분 CPU 시간이었습니다.
+> 그중 절반쯤은 오브젝트를 움직이는 함수에서, 47%쯤은 **다른 모드가 바꾼 게임 함수**를 거치는 데서 나왔습니다.
+> v0.9.0은 이 두 가지를 줄입니다. 결과가 원본과 같다는 것은 아래의 시험으로 확인했지만, **폰에서 얼마나 빨라지는지는 아직 재지 않았습니다.**
 
 ## 최적화
 
@@ -18,11 +18,16 @@ Geometry Dash 2.2091 (Windows 64비트, 안드로이드 32/64비트) / Geode v6.
 | `Multi-Core Sprites` | 스프라이트 192개 이상인 배치의 위치·회전 계산을 여러 CPU 코어로 나눔 |
 | `Faster Layer Sorting` | 오브젝트가 한꺼번에 화면에 들어올 때의 레이어 정렬을 빠르게 함 |
 | `Smart Uploads` | 내용이 그대로인 스프라이트 묶음은 다시 보내지 않고, 바뀐 것은 새 버퍼에 써서 GPU를 기다리지 않게 함. 파티클은 실제로 그릴 때만 보냄 |
+| `Faster Mod Hooks` | (안드로이드 64비트) 다른 모드가 바꾼 게임 함수를 부를 때마다 드는 비용을 줄임 |
+| `Faster Moving Objects` | (안드로이드) 곧 움직일 오브젝트를 CPU 캐시에 미리 올려 메모리를 기다리는 시간을 줄임 |
 | `Use Fast Cores` | (안드로이드) 게임 스레드를 빠른 코어에 두고 우선순위를 올림 |
 | `Performance Hint` | (안드로이드 13 이상) 프레임당 CPU 시간을 시스템에 알려 클럭을 맞추게 함 |
 
-- `Multi-Core Sprites`(작은 배치와 큰 배치 따로)와 새 버퍼 사용 여부는 켠 프레임과 끈 프레임을 번갈아 재고
-  **3% 이상 빠를 때만** 씁니다.
+- `Multi-Core Sprites`(작은 배치와 큰 배치 따로), `Faster Moving Objects`, 새 버퍼 사용 여부는 켠 프레임과 끈 프레임을
+  번갈아 재고 **3% 이상 빠를 때만** 씁니다.
+- `Faster Mod Hooks`는 Geode(TulipHook)가 훅마다 실행하는 준비 코드를 같은 일을 하는 빠른 코드로 바꿉니다. 어떤 모드가 어떤 순서로
+  불리는지는 그대로입니다. 게임을 켤 때마다 원래 코드와 결과가 같은지 확인하고, 아는 모양이 아니거나 하나라도 다르면 바꾸지 않습니다.
+- `Faster Moving Objects`는 캐시에 힌트만 줍니다. 위치 계산은 게임의 원래 코드가 합니다.
 - `Multi-Core Sprites`는 게임 코드를 여러 스레드에서 부릅니다. 같은 함수를 바꾸는 다른 모드가 있으면 쓰지 않고,
   그 구간에서 게임이 죽으면 다음 실행부터 스스로 꺼집니다. 설정을 껐다 켜고 재시작하면 다시 시도합니다.
 - `Faster Layer Sorting`은 자식의 배열 번호를 따로 기억하는 노드(`m_bUseChildIndex`)에는 쓰지 않습니다.
@@ -42,6 +47,8 @@ v0.5.0에 있던 `Level Resolution`은 화면이 나오지 않는 문제가 보�
 일시정지 메뉴의 `Stats`를 켜고 레벨을 하면 시간을 많이 쓰는 게임 함수가 화면에 나옵니다. 1초에 250번쯤 지금 실행 중인 함수를
 확인하는 방식이라 게임은 거의 느려지지 않고, `Stats`를 끄면 확인도 멈춥니다. 32비트 버전에서는 바로 위 호출자까지만 알 수 있습니다.
 
+`changes made by mods`는 다른 모드가 바꾼 함수 때문에 쓴 시간과, 어느 함수를 어느 모드가 바꿨는지입니다.
+
 15초 넘게 하고 일시정지하면 `Download/render-optimizer-report.txt`가 저장됩니다. 저장할 수 없으면 모드 저장 폴더에 두고 위치를 알려 줍니다.
 
 - 들어 있는 것: 기기·칩·안드로이드 버전, 코어 속도, 설치된 모드 목록, 레벨 ID와 오브젝트 수, 함수별 시간,
@@ -56,10 +63,11 @@ v0.5.0에 있던 `Level Resolution`은 화면이 나오지 않는 문제가 보�
 안드로이드 11 이상에서는 레벨 안에서 게임이 꺼지면 다음 실행 때 시스템이 기록한 이유를 메인 화면에 보여 줍니다.
 
 - **out of memory**: 메모리 부족. 게임의 그래픽 설정에서 Texture Quality를 낮추세요. `Stats`에 현재 메모리가 나옵니다.
-- **crashed**: 첫 번째에는 `Multi-Core Sprites`와 `Faster Layer Sorting`을, 또 튕기면 그리기를 바꾸는 기능을 모두 끕니다.
+- **crashed**: 첫 번째에는 `Multi-Core Sprites`, `Faster Layer Sorting`, `Faster Mod Hooks`, `Faster Moving Objects`를,
+  또 튕기면 그리기를 바꾸는 기능을 모두 끕니다.
   다 꺼진 상태에서도 튕기면 원인은 다른 곳일 가능성이 큽니다.
 
-`Enable Optimizations`나 `Multi-Core Sprites`를 껐다 켜고 재시작하거나 모드를 업데이트하면 모두 다시 켜집니다.
+`Enable Optimizations`나 위의 설정 중 하나를 껐다 켜고 재시작하거나 모드를 업데이트하면 모두 다시 켜집니다.
 
 ## 검증한 것
 
@@ -67,7 +75,22 @@ v0.5.0에 있던 `Level Resolution`은 화면이 나오지 않는 문제가 보�
   스프라이트 추가·제거, 깜빡임, 카메라 이동, 버퍼 재생성 등을 무작위로 섞음
 - `tests/test_profile.cpp`: 표본의 비율이 실제로 쓴 시간과 같은지, 함수 이름과 기계어를 제대로 읽는지.
   x86, arm64, arm32에서 실행
+- `tests/test_hooks.cpp`: `Faster Mod Hooks`를 실제 TulipHook 3.1.17과 비교. 여러 훅의 순서, 인자와 반환값, 깊은 재귀, 다른 스레드,
+  실행 중에 훅을 더하고 빼는 경우가 모두 원래와 같은지. arm64 에뮬레이터(qemu)에서 실행
 - `tests/test_core.cpp`: 정렬 결과가 원본의 삽입 정렬과 같은지, 스레드 풀이 빠뜨리거나 겹치지 않는지 등
+
+`test_hooks.cpp`는 [TulipHook](https://github.com/geode-sdk/TulipHook) v3.1.17을 안드로이드용 정적 라이브러리로 먼저 빌드해야 합니다.
+
+```
+cmake -S TulipHook -B tulip -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-23 -DCMAKE_BUILD_TYPE=Release -DTULIP_DONT_BUILD_TESTS=ON
+cmake --build tulip
+aarch64-linux-android23-clang++ -std=c++23 -O2 -static -I<TulipHook/include> -I<TulipHook/include/tulip> -I<geode-sdk/result의 include> \
+    tests/test_hooks.cpp <libTulipHook.a> <libdobby.a> -o test_hooks
+qemu-aarch64-static ./test_hooks
+```
+
+나머지 시험을 빌드하는 명령은 각 파일의 첫머리에 있습니다.
 
 정렬을 미리 하고 배치 계산을 나누는 아이디어는 [AlgebraDash](https://github.com/cgytrus/AlgebraDash)(MIT)를 참고했으며, 코드는 가져오지 않았습니다.
 
@@ -160,6 +183,8 @@ JSON의 `renderer`가 `vanilla`와 `optimized`로 구분됩니다.
 |---|---|
 | `src/Optimizer.*` | 최적화 훅과 안드로이드 성능 힌트 |
 | `src/AtlasUploader.hpp`, `src/QuadCull.hpp` | GPU로 보낼 양 줄이기 (`tests/test_gl.cpp`로 검증) |
+| `src/ModHooks.*`, `src/HookDispatch.hpp` | 다른 모드의 훅을 거치는 비용 줄이기 (`tests/test_hooks.cpp`로 검증) |
+| `src/Moves.*`, `src/Lookahead.hpp` | 움직일 오브젝트를 미리 캐시에 올리기 (`tests/test_core.cpp`로 검증) |
 | `src/Quality.*` | 파티클 양 옵션 |
 | `src/CrashFlag.hpp`, `src/LastExit.hpp` | 튕긴 구간 기록, 안드로이드 종료 이유 읽기 |
 | `src/AbTuner.hpp`, `src/WorkerPool.hpp` | 켬/끔 자동 비교, 스레드 풀 (`tests/test_core.cpp`로 검증) |

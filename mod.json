@@ -6,7 +6,7 @@
 	},
 	"id": "gdro.render-optimizer",
 	"name": "Render Optimizer",
-	"version": "v0.8.0",
+	"version": "v0.9.0",
 	"developer": "GDRO",
 	"description": "Skips invisible sprites, uses more CPU cores and includes a profiler and benchmark",
 	"tags": [
@@ -56,6 +56,28 @@
 			"default": true,
 			"requires-restart": true,
 			"enable-if": "optimize"
+		},
+		"opt-moves": {
+			"type": "bool",
+			"name": "Faster Moving Objects",
+			"description": "Loads the next moving objects into the CPU cache ahead of time. Levels with thousands of moving objects spend most of their time waiting for memory. Only used where it is <cy>faster</c>.",
+			"default": true,
+			"requires-restart": true,
+			"enable-if": "optimize",
+			"platforms": [
+				"android"
+			]
+		},
+		"opt-hooks": {
+			"type": "bool",
+			"name": "Faster Mod Hooks",
+			"description": "Makes game functions that <cy>other mods</c> change cheaper to call. Which mods run, and in which order, stays the same. Turned off by itself after a <cr>crash</c>.",
+			"default": true,
+			"requires-restart": true,
+			"enable-if": "optimize",
+			"platforms": [
+				"android"
+			]
 		},
 		"opt-threads": {
 			"type": "bool",
