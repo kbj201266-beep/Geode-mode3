@@ -7,10 +7,15 @@
 #include "AndroidSystem.hpp"
 #include "BatchSort.hpp"
 #include "CrashFlag.hpp"
+#include "LastExit.hpp"
 #include "QuadCull.hpp"
+#include "Quality.hpp"
 #include "Session.hpp"
 #include "WorkerPool.hpp"
 
+#ifdef GEODE_IS_ANDROID
+    #include <Geode/cocos/platform/android/jni/JniHelper.h>
+#endif
 #include <Geode/modify/CCParticleSystemQuad.hpp>
 #include <Geode/modify/CCSprite.hpp>
 #include <Geode/modify/CCSpriteBatchNode.hpp>
@@ -34,6 +39,13 @@ namespace {
     constexpr unsigned int kMinParallelSprites = 768;
     constexpr std::size_t kGrain = 192;
 
+    // 새 버퍼를 받을 때마다 GPU가 이전 것을 다 쓸 때까지 메모리가 잠시 더 든다. 프레임당 이만큼까지만 허용한다.
+#ifdef GEODE_IS_ANDROID
+    constexpr std::size_t kStreamBudget = 4 << 20;
+#else
+    constexpr std::size_t kStreamBudget = 64 << 20;
+#endif
+
     // 설정은 게임을 켤 때 한 번 읽는다. 꺼져 있으면 훅 자체를 설치하지 않는다.
     bool setting(char const* key) {
         return Mod::get()->getSettingValue<bool>("optimize") && Mod::get()->getSettingValue<bool>(key);
@@ -55,6 +67,22 @@ namespace {
     AbTuner s_multicore;
     CrashFlag s_crashFlag;
     std::string s_multicoreBlocked; // 비어 있지 않으면 여러 코어를 쓰지 않는 이유
+
+    // 레벨에서 게임이 튕기면 다음 실행부터 의심스러운 기능을 단계적으로 끈다
+    enum CrashStage : int {
+        AllOn = 0,
+        GameDataOff = 1, // 게임의 데이터를 만지는 기능(여러 코어, 정렬)을 끔
+        AllOff = 2,      // 그리기에 관여하는 기능을 모두 끔
+    };
+    int s_crashStage = AllOn;
+    CrashFlag s_levelFlag; // 레벨 안에 있는 동안 켜져 있다
+
+    std::size_t s_streamed = 0; // 이번 프레임에 새로 받은 버퍼 크기
+    bool mayStream(std::size_t bytes) {
+        if (!s_stream.active() || s_crashStage >= AllOff || s_streamed + bytes > kStreamBudget) return false;
+        s_streamed += bytes;
+        return true;
+    }
 
     struct Stats {
         std::uint64_t frames = 0;
@@ -190,6 +218,8 @@ class $modify(OptTextureAtlas, CCTextureAtlas) {
         return kept;
     }
 
+    std::size_t bufferSize() const { return sizeof(m_pQuads[0]) * m_uCapacity; }
+
     void drawNumberOfQuads(unsigned int n, unsigned int start) {
         s_atlasDrawn = true;
         bool valid = m_pQuads && m_pIndices && m_pBuffersVBO[0] && m_pBuffersVBO[1] && n && start + n <= m_uCapacity;
@@ -203,7 +233,7 @@ class $modify(OptTextureAtlas, CCTextureAtlas) {
                 count(&Stats::skipped, n - *kept);
                 if (*kept == 0) return; // 정점은 dirty로 남겨 두었다가 보일 때 올린다
                 Probe probe(s_stream);
-                this->upload(n, start, streamEnabled() && s_stream.active());
+                this->upload(n, start, streamEnabled() && m_bDirty && mayStream(this->bufferSize()));
                 uploadIndices(m_pBuffersVBO[1], s_indices.data(), *kept);
                 state.compact = true;
                 // 원본이 바인딩과 그리기를 그대로 하되, 추린 인덱스를 처음부터 읽게 한다
@@ -222,7 +252,7 @@ class $modify(OptTextureAtlas, CCTextureAtlas) {
         }
         if (!streamEnabled() || !large || !m_bDirty) return CCTextureAtlas::drawNumberOfQuads(n, start);
         Probe probe(s_stream);
-        if (s_stream.active()) this->upload(n, start, true);
+        if (mayStream(this->bufferSize())) this->upload(n, start, true);
         CCTextureAtlas::drawNumberOfQuads(n, start);
     }
 };
@@ -237,7 +267,7 @@ class $modify(OptBatchNode, CCSpriteBatchNode) {
         if (!m_pobTextureAtlas || !m_pobTextureAtlas->getTotalQuads()) return CCSpriteBatchNode::draw();
 
         Batch batch;
-        if (cullEnabled() && usesDefaultShader(this)) {
+        if (cullEnabled() && s_crashStage < AllOff && usesDefaultShader(this)) {
             batch = { m_pobTextureAtlas, cull::blendOf(m_blendFunc.src, m_blendFunc.dst) };
         }
         auto outer = std::exchange(s_batch, batch);
@@ -286,7 +316,9 @@ class $modify(OptBatchNode, CCSpriteBatchNode) {
     // 원본은 순서만 확인하고 끝난다. 결과 순서와 그 뒤의 처리는 원본이 정한다.
     void sortAllChildren() {
         bool skipped = m_bManualSortChildren && !m_bManualSortAllChildrenDirty;
-        if (m_bReorderChildDirty && !skipped && m_pChildren && m_pChildren->data && m_pChildren->data->num >= kMinQuads) {
+        // 자식마다 배열 안의 번호를 기억하는 노드는 순서만 바꾸면 번호가 어긋나, 나중에 엉뚱한 자식이 지워질 수 있다
+        bool indexed = getUseChildIndex();
+        if (m_bReorderChildDirty && !skipped && !indexed && s_crashStage < GameDataOff && m_pChildren && m_pChildren->data && m_pChildren->data->num >= kMinQuads) {
             static NearlySorted<CCObject*> s_sorter;
             bool changed = s_sorter.sort(m_pChildren->data->arr, m_pChildren->data->num, [](CCObject* child) {
                 auto node = static_cast<CCNode*>(child);
@@ -306,7 +338,7 @@ class $modify(OptSprite, CCSprite) {
     // 완전히 투명한 단독 스프라이트(페이드가 끝난 배경, 플래시 등)도 원본은 전체 면적을 GPU로 칠한다
     void draw() {
         auto blend = cull::blendOf(m_sBlendFunc.src, m_sBlendFunc.dst);
-        if (cull::transparent(reinterpret_cast<cull::Quad const&>(m_sQuad), blend) && usesDefaultShader(this)) {
+        if (s_crashStage < AllOff && cull::transparent(reinterpret_cast<cull::Quad const&>(m_sQuad), blend) && usesDefaultShader(this)) {
             count(&Stats::sprites, 1);
             return;
         }
@@ -321,8 +353,8 @@ class $modify(OptParticles, CCParticleSystemQuad) {
 
     // 파티클도 매 프레임 같은 버퍼를 덮어쓰므로 같은 이유로 새 저장소를 먼저 받는다
     void postStep() {
-        if (s_stream.active() && m_pBuffersVBO[0] && m_uTotalParticles) {
-            auto capacity = std::max(m_uTotalParticles, m_uAllocatedParticles);
+        auto capacity = std::max(m_uTotalParticles, m_uAllocatedParticles);
+        if (m_pBuffersVBO[0] && m_uTotalParticles && mayStream(sizeof(m_pQuads[0]) * capacity)) {
             glBindBuffer(GL_ARRAY_BUFFER, m_pBuffersVBO[0]);
             glBufferData(
                 GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * capacity), nullptr, GL_STREAM_DRAW
@@ -333,8 +365,79 @@ class $modify(OptParticles, CCParticleSystemQuad) {
     }
 };
 
+namespace {
+    void setCrashStage(int stage) {
+        s_crashStage = stage;
+        Mod::get()->setSavedValue<int64_t>("crash-stage", stage);
+        Mod::get()->setSavedValue<std::string>("crash-stage-version", Mod::get()->getVersion().toVString());
+        // 다음에 또 튕겨도 남아 있도록 바로 저장한다
+        if (auto saved = Mod::get()->saveData(); !saved) log::error("Could not save: {}", saved.unwrapErr());
+    }
+
+    void showLastExit([[maybe_unused]] bool wasInLevel) {
+#ifdef GEODE_IS_ANDROID
+        auto exit = android::readLastExit(JniHelper::getJavaVM());
+        if (!exit) return;
+        log::info(
+            "Last exit: reason {}, status {}, importance {}, {} MB, in level: {}", exit->reason, exit->status,
+            exit->importance, exit->memoryMb, wasInLevel
+        );
+        if (!wasInLevel || !exit->wasVisible()) return;
+
+        std::string text;
+        using Kind = android::LastExit::Kind;
+        if (exit->kind == Kind::OutOfMemory) {
+            text = "Android closed the game in a level, most likely because the phone ran <cr>out of memory</c>.\n"
+                   "Try a lower <cy>Texture Quality</c> in the game's graphics options.";
+        }
+        else if (exit->kind == Kind::NotResponding) {
+            text = "The game <cr>stopped responding</c> in a level and was closed by Android.";
+        }
+        else if (exit->kind == Kind::Crash) {
+            if (s_crashStage == AllOn) {
+                setCrashStage(GameDataOff);
+                text = "The game <cr>crashed</c> in a level.\n<cy>Multi-Core Sprites</c> and <cy>Faster Layer Sorting</c> "
+                       "are now off.";
+            }
+            else if (s_crashStage == GameDataOff) {
+                setCrashStage(AllOff);
+                text = "The game <cr>crashed</c> in a level again.\nEverything in Render Optimizer that changes drawing "
+                       "is now off.";
+            }
+            else {
+                text = "The game <cr>crashed</c> in a level even with the drawing changes of Render Optimizer off, so "
+                       "something else is probably the cause.";
+            }
+        }
+        else return;
+        text += fmt::format("\n<co>Code {}/{}, {} MB</c>", exit->reason, exit->status, exit->memoryMb);
+        FLAlertLayer::create("Render Optimizer", text, "OK")->show();
+#endif
+    }
+}
+
 namespace gro::opt {
     void onGameLoaded() {
+        if (!Mod::get()->getSettingValue<bool>("optimize")) return;
+
+        // 모드를 업데이트하면 다시 모두 켜고 시작한다
+        if (Mod::get()->getSavedValue<std::string>("crash-stage-version") == Mod::get()->getVersion().toVString()) {
+            s_crashStage = static_cast<int>(Mod::get()->getSavedValue<int64_t>("crash-stage"));
+        }
+        s_levelFlag.open((Mod::get()->getSaveDir() / "level.flag").string());
+        bool wasInLevel = s_levelFlag.blocked();
+        s_levelFlag.set(CrashFlag::Idle);
+        showLastExit(wasInLevel);
+        if (s_crashStage >= AllOff) quality::disable("off after a crash");
+
+        // 설정을 껐다 켜면 처음부터 다시 시도한다
+        for (auto key : { "optimize", "opt-multicore" }) {
+            listenForSettingChanges<bool>(key, [](bool) {
+                s_crashFlag.set(CrashFlag::Idle);
+                setCrashStage(AllOn);
+            });
+        }
+
         if (!multicoreEnabled()) return;
 
         // 다른 모드가 이 함수들을 후킹하면 그 모드의 코드가 여러 스레드에서 동시에 돌게 된다
@@ -353,8 +456,7 @@ namespace gro::opt {
             s_multicoreBlocked = "crashed before";
             Notification::create("Multi-Core Sprites is off: it crashed last time", NotificationIcon::Warning, 4)->show();
         }
-        // 설정을 껐다 켜면 다시 시도한다
-        listenForSettingChanges<bool>("opt-multicore", [](bool) { s_crashFlag.set(CrashFlag::Idle); });
+        if (s_crashStage >= GameDataOff) s_multicoreBlocked = "off after a crash";
         if (!s_multicoreBlocked.empty()) log::warn("Multi-Core Sprites is off: {}", s_multicoreBlocked);
     }
 
@@ -366,7 +468,13 @@ namespace gro::opt {
 
     void endFrame() {
         s_defaultShader = nullptr;
+        s_streamed = 0;
         count(&Stats::frames, 1);
+        static bool s_inLevel = false;
+        if (bool inLevel = PlayLayer::get() != nullptr; inLevel != s_inLevel) {
+            s_inLevel = inLevel;
+            s_levelFlag.set(inLevel ? CrashFlag::Inside : CrashFlag::Idle);
+        }
         if (streamEnabled()) s_stream.endFrame(!s_multicore.probing());
         if (multicoreEnabled() && s_multicoreBlocked.empty()) s_multicore.endFrame(!s_stream.probing());
     }
@@ -414,9 +522,13 @@ namespace gro::opt {
         sort["enabled"] = sortEnabled();
         sort["sorts"] = static_cast<double>(s_total.sorts) / n;
         out["fast_sort"] = sort;
+        out["crash_stage"] = s_crashStage;
 #ifdef GEODE_IS_ANDROID
         out["fast_cores"] = threadsEnabled() ? static_cast<int>(android::fastCores().size()) : 0;
         out["perf_hint"] = perfHintEnabled() && perfHint().working();
+        auto memory = android::readMemory();
+        out["game_memory_mb"] = memory.gameMb;
+        out["free_memory_mb"] = memory.freeMb;
 #endif
         return out;
     }
@@ -440,6 +552,13 @@ namespace gro::opt {
         out += fmt::format(
             "multi-core {}\n", s_multicoreBlocked.empty() ? state(multicoreEnabled(), s_multicore) : s_multicoreBlocked
         );
+        if (s_crashStage != AllOn) {
+            out += s_crashStage >= AllOff ? "drawing changes are off after a crash\n" : "safe mode after a crash\n";
+        }
+#ifdef GEODE_IS_ANDROID
+        auto memory = android::readMemory();
+        out += fmt::format("memory: game {} MB, free {} MB\n", memory.gameMb, memory.freeMb);
+#endif
         return out;
     }
 }

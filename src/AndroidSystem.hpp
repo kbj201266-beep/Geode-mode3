@@ -54,6 +54,23 @@ namespace gro::android {
         sched_setaffinity(gettid(), sizeof(set), &set);
     }
 
+    struct Memory {
+        int gameMb = 0; // 게임이 차지한 물리 메모리
+        int freeMb = 0; // 시스템이 아직 내줄 수 있는 메모리
+    };
+    inline Memory readMemory() {
+        auto find = [](char const* path, char const* format) {
+            long kb = 0;
+            if (auto file = std::fopen(path, "re")) {
+                char line[128];
+                while (std::fgets(line, sizeof(line), file) && std::sscanf(line, format, &kb) != 1) {}
+                std::fclose(file);
+            }
+            return static_cast<int>(kb / 1024);
+        };
+        return { find("/proc/self/status", "VmRSS: %ld kB"), find("/proc/meminfo", "MemAvailable: %ld kB") };
+    }
+
     // Android 13(API 33)부터 있는 ADPF Performance Hint API. 낮은 버전에서도 모드가 로드되도록 실행 중에 찾는다.
     class PerfHint {
     public:

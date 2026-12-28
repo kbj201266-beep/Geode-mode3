@@ -1,6 +1,7 @@
 #include "Session.hpp"
 
 #include "Optimizer.hpp"
+#include "Quality.hpp"
 
 #include <Geode/loader/GameEvent.hpp>
 #include <Geode/ui/OverlayManager.hpp>
@@ -127,6 +128,7 @@ namespace gro {
 
     void Session::onGameLoaded() {
         log::info("GL {} | {} | {}", glString(GL_VERSION), glString(GL_VENDOR), glString(GL_RENDERER));
+        quality::onGameLoaded();
         opt::onGameLoaded();
         if (profiling()) {
             glcount::install();
@@ -351,6 +353,9 @@ namespace gro {
         if (capped) warnings.push("frame rate reached the game's FPS limit");
         if (avg.size() < 3) warnings.push("fewer than 3 valid runs");
         if (profiling()) warnings.push("profile mode is on");
+        if (quality::resolution() < 100 || quality::particles() < 100) {
+            warnings.push("picture quality is reduced, do not compare with the original");
+        }
         if (!m_missingHooks.empty()) warnings.push("some hooks are missing");
 
         env["mod"] = Mod::get()->getVersion().toVString();
@@ -371,6 +376,8 @@ namespace gro {
 
         root["renderer"] = opt::anyEnabled() ? "optimized" : "vanilla";
         root["optimizations"] = opt::toJson();
+        root["level_resolution_pct"] = quality::resolution();
+        root["particle_amount_pct"] = quality::particles();
         root["mode"] = profiling() ? "profile" : "benchmark";
         root["finished"] = reason;
         root["comparable"] = warnings.size() == 0;
@@ -443,6 +450,7 @@ namespace gro {
         );
         if (opt::anyEnabled()) text += opt::summary();
         else text += "optimizations are off\n";
+        text += quality::summary();
         if (profiling()) {
             auto out = std::back_inserter(text);
             if (m_live.gpuFrames) {
