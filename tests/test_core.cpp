@@ -6,6 +6,7 @@
 #include "../src/QuadCull.hpp"
 #include "../src/WorkerPool.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -163,5 +164,79 @@ int main() {
         check(collectVisible(quads.data(), in.data(), 0, 5, f, normal, out.data()) == 2, "보이는 쿼드 수");
         check(std::equal(out.begin(), out.begin() + 6, in.begin()) && std::equal(out.begin() + 6, out.begin() + 12, in.begin() + 18), "순서와 인덱스 유지");
         check(collectVisible(quads.data(), in.data(), 3, 2, f, normal, out.data()) == 1 && out[0] == 12, "start부터 세기");
+    }
+
+    // 잴 대상이 없는 튜너가 측정을 붙잡고 있으면 다른 튜너가 영원히 기다리게 된다
+    {
+        AbTuner absent, present;
+        int frames = 0;
+        for (; frames < 2000 && !present.decided(); ++frames) {
+            present.add(present.active() ? 1 : 2);
+            absent.endFrame(!present.probing()); // 대상이 없어 add가 불리지 않는다
+            present.endFrame(!absent.probing());
+        }
+        check(present.decided() && present.chosen() && !absent.decided(), "대상이 없는 튜너는 자리를 비켜 줌");
+        for (int i = 0; i < 2000 && !absent.decided(); ++i) { // 뒤늦게 대상이 나타나면 다시 잰다
+            absent.add(absent.active() ? 1 : 2);
+            absent.endFrame(true);
+        }
+        check(absent.chosen(), "나중에 대상이 나타나면 측정함");
+    }
+
+    // 한꺼번에 계산하는 검사가 하나씩 계산하는 검사와 같은 답을 내는가. NaN과 무한대도 섞는다.
+    {
+        std::mt19937 rng(7);
+        auto rnd = [&](float a, float b) { return a + (b - a) * float(rng() % 100001) / 100000.f; };
+        float const inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<cull::Quad> quads(200000);
+        for (auto& q : quads) {
+            float cx = rnd(-3, 3), cy = rnd(-3, 3), size = rng() % 5 ? rnd(0, 1) : 0;
+            std::uint8_t color = std::uint8_t(rng() % 3 ? 0 : rng()), alpha = std::uint8_t(rng() % 2 ? 0 : rng());
+            for (auto& v : q.v) v = { cx + rnd(-size, size), cy + rnd(-size, size), rnd(-0.1f, 0.1f), color, color, color, alpha, 0, 0 };
+            if (rng() % 20 == 0) q.v[rng() % 4].a = 1;
+            if (rng() % 50 == 0) (rng() % 2 ? q.v[rng() % 4].x : q.v[rng() % 4].y) = rng() % 2 ? nan : inf;
+        }
+        float const mvp[16] = { 0.9f, 0.2f, 0, 0.1f, -0.2f, 0.9f, 0, 0.05f, 0, 0, 0, -0.1f, 0.1f, -0.1f, 0, 1 };
+        cull::Frustum frustum(mvp);
+        for (auto blend : { cull::Blend::Unknown, cull::Blend::AlphaScaled, cull::Blend::Premultiplied }) {
+            cull::Invisible invisible(frustum, blend);
+            std::size_t different = 0, hidden = 0;
+            for (auto const& q : quads) {
+                bool slow = cull::collapsed(q) || cull::transparent(q, blend) || frustum.outside(q);
+                different += slow != invisible(q);
+                hidden += slow;
+            }
+            check(different == 0 && hidden > quads.size() / 10 && hidden < quads.size(), "SIMD 검사가 하나씩 검사한 것과 같음");
+        }
+        std::vector<cull::Quad> out(quads.size());
+        std::vector<std::uint16_t> indices(quads.size() * 6), picked(quads.size() * 6);
+        for (std::size_t i = 0; i < indices.size(); ++i) indices[i] = std::uint16_t(i * 7);
+        auto n = cull::collectVisible(quads.data(), quads.size(), frustum, cull::Blend::AlphaScaled, out.data());
+        auto m = cull::collectVisible(quads.data(), indices.data(), 0, quads.size(), frustum, cull::Blend::AlphaScaled, picked.data());
+        cull::Invisible invisible(frustum, cull::Blend::AlphaScaled);
+        std::size_t at = 0;
+        bool right = n == m;
+        for (std::size_t i = 0; i < quads.size() && right; ++i) {
+            if (invisible(quads[i])) continue;
+            right = !std::memcmp(&out[at], &quads[i], sizeof(quads[i])) && !std::memcmp(&picked[at * 6], &indices[i * 6], 12);
+            ++at;
+        }
+        check(right && at == n, "보이는 쿼드만 순서대로 모음");
+
+        // 속도: 매번 같은 답을 내는 두 방법을 비교한다
+        auto time = [&](auto const& hiddenOf) {
+            double best = 1e9;
+            std::size_t sum = 0;
+            for (int r = 0; r < 15; ++r) {
+                auto start = std::chrono::steady_clock::now();
+                for (auto const& q : quads) sum += hiddenOf(q);
+                best = std::min(best, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count());
+            }
+            return sum ? best / double(quads.size()) : 0;
+        };
+        double slow = time([&](auto const& q) {
+            return cull::collapsed(q) || cull::transparent(q, cull::Blend::AlphaScaled) || frustum.outside(q);
+        });
+        std::printf("     쿼드 하나 검사(이 컴퓨터): 하나씩 %.1f ns, SIMD %.1f ns\n", slow, time(invisible));
     }
 }
