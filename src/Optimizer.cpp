@@ -83,7 +83,7 @@ namespace {
         std::uint64_t skipped = 0;   // 그중 화면에 영향이 없어 뺀 쿼드
         std::uint64_t sent = 0;      // 보낸 정점 데이터 (바이트)
         std::uint64_t unchanged = 0; // 내용이 같아 보내지 않은 데이터 (바이트)
-        std::uint64_t sprites = 0;   // 통째로 건너뛴 단독 스프라이트와 파티클 묶음
+        std::uint64_t draws = 0;     // 전부 안 보여서 통째로 없앤 드로우콜
         std::uint64_t sorts = 0;    // 미리 정렬한 횟수
     };
     Stats s_window; // summary()가 비운다
@@ -168,14 +168,26 @@ class $modify(OptTextureAtlas, CCTextureAtlas) {
     void drawNumberOfQuads(unsigned int n, unsigned int start) {
         s_atlasDrawn = true;
         bool valid = m_pQuads && m_pIndices && m_pBuffersVBO[0] && m_pBuffersVBO[1] && start + n <= m_uCapacity;
-        auto known = s_atlases.find(this);
-        if (!valid || (n < kMinQuads && known == s_atlases.end())) return CCTextureAtlas::drawNumberOfQuads(n, start);
+        if (!valid || !n) return CCTextureAtlas::drawNumberOfQuads(n, start);
 
-        auto& state = known != s_atlases.end() ? known->second : s_atlases[this];
         AtlasView view {
             reinterpret_cast<cull::Quad const*>(m_pQuads), m_pIndices, m_pBuffersVBO[0], m_pBuffersVBO[1],
             m_uTotalQuads, m_uCapacity, m_bDirty,
         };
+        std::optional<cull::Frustum> frustum;
+        DrawOptions options;
+        if (s_batch.atlas == this) { // 뺄 수 있는 배치일 때만 채워져 있다
+            options.frustum = &frustum.emplace(currentFrustum());
+            options.blend = s_batch.blend;
+        }
+        auto known = s_atlases.find(this);
+        if (n < kMinQuads) {
+            // 보내지 않은 변경은 dirty로 남아 있다가 보일 때 보내진다
+            if (AtlasUploader::allHidden(view, n, start, options)) return count(&Stats::draws, 1);
+            if (known == s_atlases.end()) return CCTextureAtlas::drawNumberOfQuads(n, start);
+        }
+
+        auto& state = known != s_atlases.end() ? known->second : s_atlases[this];
         if (s_crashStage >= AllOff) {
             s_uploader.restore(state, view);
             m_bDirty = view.dirty;
@@ -183,17 +195,11 @@ class $modify(OptTextureAtlas, CCTextureAtlas) {
         }
 
         Probe probe(s_stream);
-        std::optional<cull::Frustum> frustum;
-        DrawOptions options;
-        if (cullEnabled() && s_batch.atlas == this && n >= kMinQuads) {
-            options.frustum = &frustum.emplace(currentFrustum());
-            options.blend = s_batch.blend;
-        }
         options.skipUnchanged = streamEnabled();
         options.stream = streamEnabled() && s_stream.active();
         auto plan = s_uploader.prepare(state, view, n, start, options);
         m_bDirty = view.dirty;
-        if (plan.count == 0) return;
+        if (plan.count == 0) return count(&Stats::draws, 1);
         auto original = m_pIndices;
         // 원본은 인덱스 버퍼를 쓰지만, 기기에 따라 이 배열을 직접 읽을 수도 있으므로 같은 내용을 가리키게 한다
         if (plan.indices) m_pIndices = const_cast<GLushort*>(plan.indices);
@@ -282,47 +288,68 @@ class $modify(OptSprite, CCSprite) {
         expectHooks(self, { "cocos2d::CCSprite::draw" }, cullEnabled());
     }
 
-    // 완전히 투명한 단독 스프라이트(페이드가 끝난 배경, 플래시 등)도 원본은 전체 면적을 GPU로 칠한다
+    // 단독 스프라이트는 하나하나가 드로우콜이고, 투명해도(페이드가 끝난 배경, 플래시 등) 원본은 전체 면적을 칠한다
     void draw() {
-        auto blend = cull::blendOf(m_sBlendFunc.src, m_sBlendFunc.dst);
-        if (s_crashStage < AllOff && cull::transparent(reinterpret_cast<cull::Quad const&>(m_sQuad), blend) && usesDefaultShader(this)) {
-            count(&Stats::sprites, 1);
-            return;
+        auto const& quad = reinterpret_cast<cull::Quad const&>(m_sQuad);
+        if (s_crashStage < AllOff && usesDefaultShader(this)
+            && !cull::anyVisible(&quad, 1, currentFrustum(), cull::blendOf(m_sBlendFunc.src, m_sBlendFunc.dst))) {
+            return count(&Stats::draws, 1);
         }
         CCSprite::draw();
     }
 };
 
+namespace {
+    bool s_particlesDrawn = false;   // 파티클 그리기 훅이 실제로 불리는 것을 확인했다
+    bool s_sendingParticles = false; // 미뤄 둔 전송을 하는 중
+}
+
 class $modify(OptParticles, CCParticleSystemQuad) {
+    struct Fields {
+        bool waiting = false; // 바뀐 파티클을 아직 보내지 않았다
+    };
+
     static void onModify(auto& self) {
         expectHooks(self, { "cocos2d::CCParticleSystemQuad::postStep" }, streamEnabled());
-        expectHooks(self, { "cocos2d::CCParticleSystemQuad::draw" }, cullEnabled());
+        expectHooks(self, { "cocos2d::CCParticleSystemQuad::draw" }, cullEnabled() || streamEnabled());
     }
 
     // 파티클 묶음은 하나하나가 드로우콜이다. 모두 화면 밖이거나 투명하면 부르지 않는다.
     void draw() {
-        bool known = s_crashStage < AllOff && m_pQuads && m_uParticleIdx && m_uParticleIdx <= m_uTotalParticles
-            && usesDefaultShader(this);
-        if (known) {
-            auto quads = reinterpret_cast<cull::Quad const*>(m_pQuads);
+        s_particlesDrawn = true;
+        if (cullEnabled() && s_crashStage < AllOff && m_pQuads && usesDefaultShader(this)) {
+            // 이름이 같은 멤버가 두 클래스에 있고 원본이 어느 것을 개수로 쓰는지 알 수 없으므로 가장 큰 값까지 본다
+            auto n = std::max({ CCParticleSystem::m_uParticleIdx, m_uParticleCount, static_cast<unsigned int>(m_uParticleIdx) });
+            n = std::min(n, m_uTotalParticles);
             auto blend = cull::blendOf(m_tBlendFunc.src, m_tBlendFunc.dst);
-            if (!cull::anyVisible(quads, m_uParticleIdx, currentFrustum(), blend)) {
-                count(&Stats::sprites, 1);
-                return;
+            if (!cull::anyVisible(reinterpret_cast<cull::Quad const*>(m_pQuads), n, currentFrustum(), blend)) {
+                return count(&Stats::draws, 1);
             }
+        }
+        if (auto fields = m_fields.self(); fields->waiting) {
+            fields->waiting = false;
+            s_sendingParticles = true;
+            CCParticleSystemQuad::postStep(); // 아래 훅을 거쳐 원본이 보낸다
+            s_sendingParticles = false;
         }
         CCParticleSystemQuad::draw();
     }
 
-    // 파티클도 매 프레임 같은 버퍼를 덮어쓰므로 같은 이유로 새 저장소를 먼저 받는다
+    // 원본은 움직일 때마다 모든 파티클을 GPU로 보낸다. 실제로 그릴 때까지 미루면 안 보이는 묶음은 보내지 않아도 된다.
     void postStep() {
-        auto capacity = std::max(m_uTotalParticles, m_uAllocatedParticles);
-        auto bytes = sizeof(m_pQuads[0]) * capacity;
-        if (s_stream.active() && s_crashStage < AllOff && m_pBuffersVBO[0] && bytes && bytes <= s_uploader.budget) {
-            s_uploader.budget -= bytes;
-            glBindBuffer(GL_ARRAY_BUFFER, m_pBuffersVBO[0]);
-            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_DRAW);
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
+        if (s_crashStage < AllOff) {
+            if (s_particlesDrawn && !s_sendingParticles) {
+                m_fields->waiting = true;
+                return;
+            }
+            // 매 프레임 같은 버퍼를 덮어쓰므로 아틀라스와 같은 이유로 새 저장소를 먼저 받는다
+            auto bytes = sizeof(m_pQuads[0]) * std::max(m_uTotalParticles, m_uAllocatedParticles);
+            if (s_stream.active() && m_pBuffersVBO[0] && bytes && bytes <= s_uploader.budget) {
+                s_uploader.budget -= bytes;
+                glBindBuffer(GL_ARRAY_BUFFER, m_pBuffersVBO[0]);
+                glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_DRAW);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+            }
         }
         CCParticleSystemQuad::postStep();
     }
@@ -444,12 +471,13 @@ namespace gro::opt {
             s_inLevel = inLevel;
             s_levelFlag.set(inLevel ? CrashFlag::Inside : CrashFlag::Idle);
         }
-        auto& [small, large] = s_multicore;
+        // "small"은 Windows 헤더가 char로 바꿔 버리는 단어라 변수 이름으로 쓸 수 없다
+        auto& [few, many] = s_multicore;
         bool multicore = multicoreEnabled() && s_multicoreBlocked.empty();
-        if (streamEnabled()) s_stream.endFrame(!small.probing() && !large.probing());
+        if (streamEnabled()) s_stream.endFrame(!few.probing() && !many.probing());
         if (multicore) {
-            large.endFrame(!s_stream.probing() && !small.probing());
-            small.endFrame(!s_stream.probing() && !large.probing());
+            many.endFrame(!s_stream.probing() && !few.probing());
+            few.endFrame(!s_stream.probing() && !many.probing());
         }
     }
 
@@ -487,7 +515,7 @@ namespace gro::opt {
         cull["enabled"] = cullEnabled();
         cull["quads"] = static_cast<double>(s_total.quads) / n;
         cull["skipped_quads"] = static_cast<double>(s_total.skipped) / n;
-        cull["skipped_sprites"] = static_cast<double>(s_total.sprites) / n;
+        cull["skipped_draw_calls"] = static_cast<double>(s_total.draws) / n;
         out["skip_invisible"] = cull;
         out["stream_upload"] = tuned(streamEnabled(), s_stream);
         out["uploaded_kb"] = static_cast<double>(s_total.sent) / 1024 / n;
@@ -522,8 +550,8 @@ namespace gro::opt {
         std::string out;
         if (cullEnabled()) {
             out += fmt::format(
-                "skipped {:.0f} of {:.0f} batch quads, {:.0f} sprites/particles\n", static_cast<double>(w.skipped) / n,
-                static_cast<double>(w.quads) / n, static_cast<double>(w.sprites) / n
+                "skipped {:.0f} of {:.0f} batch quads, {:.0f} draw calls\n", static_cast<double>(w.skipped) / n,
+                static_cast<double>(w.quads) / n, static_cast<double>(w.draws) / n
             );
         }
         out += fmt::format(

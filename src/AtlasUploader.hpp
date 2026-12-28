@@ -53,14 +53,18 @@ namespace gro {
         class State {
             friend AtlasUploader;
             enum class Mirror {
-                Original, // 버퍼는 원본이 관리하는 그대로다
-                Tracked,  // 버퍼 = copy (모든 쿼드)
-                Compact,  // 버퍼 = 마지막에 보이던 쿼드만
+                // 버퍼는 원본이 관리하는 그대로다
+                Original,
+                // 아래는 우리가 필요한 만큼만 받은 버퍼다. 원본이 쓰기에는 작을 수 있으므로 바뀐 내용도 우리가 보낸다.
+                Owned,   // 앞에서부터 sent개의 쿼드가 들어 있다
+                Tracked, // Owned이고, 그 내용이 copy에도 있다
+                Compact, // 마지막에 보이던 쿼드만 들어 있다
             };
             Mirror mirror = Mirror::Original;
             bool compactIndices = false;
             std::vector<cull::Quad> copy; // Tracked일 때 버퍼의 내용
-            std::size_t bytes = 0;        // 그때 만든 버퍼 크기 = 우리가 채운 버퍼라는 표시
+            std::size_t bytes = 0;        // 우리가 만든 버퍼의 크기 = 우리가 채운 버퍼라는 표시
+            std::size_t sent = 0;
             int rest = 0;                 // 뺄 것이 거의 없던 묶음은 몇 번 쉬었다가 다시 본다
             int restLength = 0;
             int changes = 0; // 연속으로 내용이 바뀐 횟수
@@ -69,14 +73,20 @@ namespace gro {
 
         public:
             void freeCopy() {
-                if (mirror == Mirror::Tracked) mirror = Mirror::Original;
+                if (mirror == Mirror::Tracked) mirror = Mirror::Owned;
                 copy = {};
             }
         };
 
+        // 전부 안 보이는가. 이때는 드로우콜 하나를 통째로 아낄 수 있으므로 작은 묶음에서도 볼 만하다.
+        static bool allHidden(AtlasView const& a, std::size_t n, std::size_t start, DrawOptions const& o) {
+            return o.frustum && !cull::anyVisible(a.quads + start, n, *o.frustum, o.blend);
+        }
+
         // 원본이 plan대로 그리기만 하면 되도록 버퍼를 맞춘다. [start, start + n)은 용량 안이어야 한다.
         DrawPlan prepare(State& s, AtlasView& a, std::size_t n, std::size_t start, DrawOptions const& options) {
             validate(s, a);
+            if ((s.mirror == Mirror::Owned || s.mirror == Mirror::Tracked) && s.sent < start + n) a.dirty = true;
             if (a.dirty && unchanged(s, a, n, start)) {
                 a.dirty = false;
                 s.changes = 0;
@@ -111,8 +121,7 @@ namespace gro {
             }
             if (large) saved.quads += n;
             restoreIndices(s, a);
-            if (large || s.mirror == State::Mirror::Compact) sendAll(s, a, n, start, options);
-            else if (a.dirty) s.mirror = State::Mirror::Original; // 작은 묶음은 원본이 보낸다
+            if (large || s.mirror != Mirror::Original) sendAll(s, a, n, start, options); // 아니면 원본이 보낸다
             return { n, start, nullptr };
         }
 
@@ -120,7 +129,10 @@ namespace gro {
         void restore(State& s, AtlasView& a) {
             validate(s, a);
             restoreIndices(s, a);
-            if (s.mirror == Mirror::Compact) sendAll(s, a, a.total, 0, {});
+            if (s.mirror == Mirror::Original) return;
+            create(s, a, a.capacity, a.capacity, a.quads);
+            s.mirror = Mirror::Original;
+            a.dirty = false;
         }
 
         Saved saved;
@@ -162,8 +174,7 @@ namespace gro {
             glBindBuffer(GL_ARRAY_BUFFER, a.vertexBuffer);
             glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
-            bool fits = s.mirror == Mirror::Compact || s.bytes >= static_cast<std::size_t>(bytesOf(a.capacity));
-            if (static_cast<std::size_t>(size) == s.bytes && fits) return;
+            if (static_cast<std::size_t>(size) == s.bytes) return;
             s.mirror = Mirror::Original;
             a.dirty = true;
         }
@@ -192,8 +203,7 @@ namespace gro {
 
         // m_quads에 모아 둔 보이는 쿼드를 버퍼 앞부분에 채운다
         void sendCompact(State& s, AtlasView& a, std::size_t kept) {
-            std::size_t room = (kept + 255) / 256 * 256; // 크기가 매번 달라지면 드라이버가 메모리를 재사용하지 못한다
-            create(s, a, room, kept, m_quads.data());
+            create(s, a, roomFor(kept), kept, m_quads.data());
             s.mirror = Mirror::Compact;
             a.dirty = false;
         }
@@ -201,24 +211,23 @@ namespace gro {
         // 버퍼의 [start, start + n)이 quads와 같아지게 한다
         void sendAll(State& s, AtlasView& a, std::size_t n, std::size_t start, DrawOptions const& options) {
             auto used = std::min(std::max(a.total, start + n), a.capacity);
-            if (s.mirror == Mirror::Compact) {
-                // 버퍼에 일부만 들어 있으므로 원래 크기로 되돌리며 전부 보낸다
-                create(s, a, a.capacity, used, a.quads);
-                s.mirror = Mirror::Original;
-                a.dirty = false;
-                return;
-            }
-            if (!a.dirty) return;
+            if (!a.dirty && s.mirror != Mirror::Compact) return;
             a.dirty = false;
-            auto whole = static_cast<std::size_t>(bytesOf(a.capacity));
-            if (options.skipUnchanged && s.changes <= kMaxChanges && take(whole)) {
-                create(s, a, a.capacity, used, a.quads);
-                s.mirror = Mirror::Tracked;
-                s.copy.assign(a.quads, a.quads + used);
-                return;
-            }
-            s.mirror = Mirror::Original;
-            if (options.stream && take(whole)) return create(s, a, a.capacity, used, a.quads);
+            bool track = options.skipUnchanged && s.changes <= kMaxChanges;
+            bool fresh = (track || options.stream) && take(static_cast<std::size_t>(bytesOf(roomFor(used))));
+            if (!fresh && s.mirror == Mirror::Original) return overwrite(a, start, n);
+
+            if (fresh || s.bytes < static_cast<std::size_t>(bytesOf(used))) create(s, a, roomFor(used), used, a.quads);
+            else overwrite(a, 0, used);
+            s.sent = used;
+            s.mirror = fresh && track ? Mirror::Tracked : Mirror::Owned;
+            if (s.mirror == Mirror::Tracked) s.copy.assign(a.quads, a.quads + used);
+        }
+
+        // 크기가 매번 달라지면 드라이버가 메모리를 재사용하지 못한다
+        static constexpr std::size_t roomFor(std::size_t quads) { return (quads + 127) / 128 * 128; }
+
+        void overwrite(AtlasView const& a, std::size_t start, std::size_t n) {
             glBindBuffer(GL_ARRAY_BUFFER, a.vertexBuffer);
             glBufferSubData(GL_ARRAY_BUFFER, bytesOf(start), bytesOf(n), a.quads + start);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
