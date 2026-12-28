@@ -8,6 +8,10 @@ Makes heavy levels cheaper to draw without changing how they look:
 - Avoids waiting for the GPU when sprites and particles change
 - Keeps the game on the fast CPU cores (Android)
 
+Two optional settings trade picture quality for speed and are off by default: **Level Resolution** and **Particle Amount**.
+
+If the game closes inside a level, Android's reason is shown at the next start and risky optimizations are turned off step by step.
+
 It also includes a profiler and a repeatable benchmark so you can check the effect yourself.
 
 Physics, hitboxes, input and TPS are not changed. Multi-core updates and streamed uploads are measured in every level and only used where they are faster.

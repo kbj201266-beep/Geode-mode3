@@ -6,7 +6,7 @@
 	},
 	"id": "gdro.render-optimizer",
 	"name": "Render Optimizer",
-	"version": "v0.4.0",
+	"version": "v0.5.0",
 	"developer": "GDRO",
 	"description": "Skips invisible sprites, uses more CPU cores and includes a profiler and benchmark",
 	"tags": [
@@ -78,6 +78,34 @@
 			"platforms": [
 				"android"
 			]
+		},
+		"quality-title": {
+			"type": "title",
+			"name": "Quality for Speed"
+		},
+		"level-resolution": {
+			"type": "int",
+			"name": "Level Resolution (%)",
+			"description": "Draws levels at a lower resolution and scales them up. Helps when <cy>the GPU is slow</c>. Menus stay sharp. 100 keeps the original picture.",
+			"default": 100,
+			"min": 40,
+			"max": 100,
+			"control": {
+				"slider-step": 5
+			},
+			"enable-if": "optimize"
+		},
+		"particle-amount": {
+			"type": "int",
+			"name": "Particle Amount (%)",
+			"description": "Creates fewer particles in levels. 100 keeps the original amount.",
+			"default": 100,
+			"min": 10,
+			"max": 100,
+			"control": {
+				"slider-step": 10
+			},
+			"enable-if": "optimize"
 		},
 		"bench-title": {
 			"type": "title",

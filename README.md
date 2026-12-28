@@ -23,11 +23,36 @@ Geometry Dash 2.2091 (Windows 64비트, 안드로이드 32/64비트) / Geode v6.
 - `Multi-Core Sprites`와 `Streamed Uploads`는 켠 프레임과 끈 프레임을 번갈아 재고 **3% 이상 빠를 때만** 씁니다.
 - `Multi-Core Sprites`는 게임 코드를 여러 스레드에서 부릅니다. 같은 함수를 바꾸는 다른 모드가 있으면 쓰지 않고,
   그 구간에서 게임이 죽으면 다음 실행부터 스스로 꺼집니다. 설정을 껐다 켜고 재시작하면 다시 시도합니다.
+- `Faster Layer Sorting`은 자식의 배열 번호를 따로 기억하는 노드(`m_bUseChildIndex`)에는 쓰지 않습니다.
+  v0.4.0은 이 번호를 어긋나게 만들 수 있었고, 그러면 나중에 다른 오브젝트가 지워져 튕길 수 있습니다.
+- `Streamed Uploads`가 안드로이드에서 새로 받는 버퍼는 프레임당 4MB까지입니다.
 - `Enable Optimizations`를 끄고 재시작하면 최적화 훅이 아예 설치되지 않습니다. 문제가 생겼을 때의 안전 모드이자 비교용 원본입니다.
 
-### 검증한 것
+## 화질을 낮추는 선택 옵션
+
+기본값 100%에서는 원본과 똑같이 그립니다. 게임 도중에 바꿔도 바로 적용됩니다.
+
+| 설정 | 하는 일 |
+|---|---|
+| `Level Resolution (%)` | 레벨을 낮은 해상도로 그린 뒤 늘림. **GPU가 느릴 때** 효과가 있음. 메뉴는 선명한 그대로 |
+| `Particle Amount (%)` | 레벨에서 새로 나오는 파티클 수를 줄임. CPU와 GPU 모두 덜 씀 |
+
+이 옵션을 쓰면 벤치마크 결과에 비율이 기록되고 `comparable`이 `false`가 됩니다. 원본과 비교하는 숫자로 쓰지 마세요.
+
+## 튕겼을 때
+
+안드로이드 11 이상에서는 레벨 안에서 게임이 꺼지면 다음 실행 때 시스템이 기록한 이유를 메인 화면에 보여 줍니다.
+
+- **out of memory**: 메모리 부족. 게임의 그래픽 설정에서 Texture Quality를 낮추세요. `Stats`에 현재 메모리가 나옵니다.
+- **crashed**: 첫 번째에는 `Multi-Core Sprites`와 `Faster Layer Sorting`을, 또 튕기면 그리기를 바꾸는 기능을 모두 끕니다.
+  다 꺼진 상태에서도 튕기면 원인은 다른 곳일 가능성이 큽니다.
+
+`Enable Optimizations`나 `Multi-Core Sprites`를 껐다 켜고 재시작하거나 모드를 업데이트하면 모두 다시 켜집니다.
+
+## 검증한 것
 
 - `tests/test_gl.cpp`: 안 보이는 쿼드를 뺀 그림이 원본과 픽셀까지 같은지 실제 OpenGL ES로 비교 (무작위 장면 100개)
+- `tests/test_scale.cpp`: 낮은 해상도로 그려도 위치와 방향이 같고, 게임의 OpenGL 상태를 되돌려 놓는지
 - `tests/test_core.cpp`: 정렬 결과가 원본의 삽입 정렬과 같은지, 스레드 풀이 빠뜨리거나 겹치지 않는지 등
 
 정렬을 미리 하고 배치 계산을 나누는 아이디어는 [AlgebraDash](https://github.com/cgytrus/AlgebraDash)(MIT)를 참고했으며, 코드는 가져오지 않았습니다.
@@ -120,6 +145,8 @@ JSON의 `renderer`가 `vanilla`와 `optimized`로 구분됩니다.
 | 파일 | 역할 |
 |---|---|
 | `src/Optimizer.*` | 최적화 훅과 안드로이드 성능 힌트 |
+| `src/Quality.*`, `src/ScaledTarget.hpp` | 해상도·파티클 옵션, 축소 렌더링 (`tests/test_scale.cpp`로 검증) |
+| `src/CrashFlag.hpp`, `src/LastExit.hpp` | 튕긴 구간 기록, 안드로이드 종료 이유 읽기 |
 | `src/AbTuner.hpp`, `src/WorkerPool.hpp` | 켬/끔 자동 비교, 스레드 풀 (`tests/test_core.cpp`로 검증) |
 | `src/Hooks.cpp` | 측정용 후킹. 원본을 그대로 호출하고 시간만 잰다 |
 | `src/Session.*` | 프레임 집계, 반복 측정, 결과 저장, 화면 표시 |
