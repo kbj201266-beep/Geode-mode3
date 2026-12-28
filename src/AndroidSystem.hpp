@@ -1,0 +1,94 @@
+#pragma once
+// 안드로이드 전용: 스레드를 빠른 코어에 두고, 프레임에 걸린 시간을 시스템에 알린다.
+// 게임이 하는 일은 바꾸지 않는다. 실패하면 아무 일도 하지 않는다.
+
+#include <Geode/platform/cplatform.h>
+
+#ifdef GEODE_IS_ANDROID
+
+#include <dlfcn.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace gro::android {
+    // 가장 느린 코어 묶음을 뺀 나머지. 모두 같은 속도이거나 읽을 수 없으면 비어 있다.
+    inline std::vector<int> const& fastCores() {
+        static auto const cores = [] {
+            std::vector<std::pair<int, long>> all;
+            long slowest = 0;
+            for (int i = 0; i < CPU_SETSIZE && i < 32; ++i) {
+                auto path = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
+                auto file = std::fopen(path.c_str(), "re");
+                if (!file) continue;
+                long khz = 0;
+                if (std::fscanf(file, "%ld", &khz) == 1 && khz > 0) {
+                    slowest = all.empty() ? khz : std::min(slowest, khz);
+                    all.emplace_back(i, khz);
+                }
+                std::fclose(file);
+            }
+            std::vector<int> out;
+            for (auto [cpu, khz] : all) {
+                if (khz > slowest) out.push_back(cpu);
+            }
+            return out;
+        }();
+        return cores;
+    }
+
+    // 지금 스레드를 화면 그리기용 우선순위로 올리고 느린 코어로 밀려나지 않게 한다
+    inline void preferFastCores() {
+        // android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY. 앱이 자기 스레드에 쓸 수 있는 값이다.
+        setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -8);
+        auto const& cores = fastCores();
+        if (cores.size() < 2) return; // 빠른 코어가 하나뿐이면 다른 스레드와 다투게 된다
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int cpu : cores) CPU_SET(cpu, &set);
+        sched_setaffinity(gettid(), sizeof(set), &set);
+    }
+
+    // Android 13(API 33)부터 있는 ADPF Performance Hint API. 낮은 버전에서도 모드가 로드되도록 실행 중에 찾는다.
+    class PerfHint {
+    public:
+        // GL 스레드에서 부를 것
+        void report(double ms, double targetMs) {
+            if (!m_lib) return;
+            if (int tid = gettid(); tid != m_tid) open(tid, targetMs); // GL 스레드가 새로 만들어진 경우 포함
+            if (m_session) m_report(m_session, static_cast<std::int64_t>(ms * 1e6));
+        }
+        bool working() const { return m_session != nullptr; }
+
+    private:
+        void open(int tid, double targetMs) {
+            m_tid = tid;
+            auto getManager = reinterpret_cast<void* (*)()>(dlsym(m_lib, "APerformanceHint_getManager"));
+            auto create = reinterpret_cast<void* (*)(void*, std::int32_t const*, std::size_t, std::int64_t)>(
+                dlsym(m_lib, "APerformanceHint_createSession")
+            );
+            auto close = reinterpret_cast<void (*)(void*)>(dlsym(m_lib, "APerformanceHint_closeSession"));
+            m_report = reinterpret_cast<int (*)(void*, std::int64_t)>(
+                dlsym(m_lib, "APerformanceHint_reportActualWorkDuration")
+            );
+            if (m_session && close) close(m_session);
+            m_session = nullptr;
+            void* manager = getManager ? getManager() : nullptr;
+            if (!manager || !create || !m_report) return;
+            std::int32_t id = tid;
+            m_session = create(manager, &id, 1, static_cast<std::int64_t>((targetMs > 0 ? targetMs : 16.667) * 1e6));
+        }
+
+        void* m_lib = dlopen("libandroid.so", RTLD_NOW);
+        void* m_session = nullptr;
+        int (*m_report)(void*, std::int64_t) = nullptr;
+        int m_tid = 0;
+    };
+}
+
+#endif

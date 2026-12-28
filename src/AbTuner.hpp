@@ -11,7 +11,7 @@ namespace gro {
         static constexpr int kBlock = 8;           // 같은 설정을 유지하는 프레임 수
         static constexpr int kSkip = 2;            // 블록 앞부분은 이전 설정의 영향이 남아 버린다
         static constexpr int kBlocks = 8;          // 끔/켬을 4번씩
-        static constexpr int kHoldFrames = 1800;   // 결정을 유지하는 프레임 수
+        static constexpr int kHoldFrames = 600;    // 결정을 유지하는 프레임 수
         static constexpr double kMinGain = 0.03;   // 3% 이상 빨라야 켠다
 
         // 이번 프레임에 최적화를 쓸 것인가

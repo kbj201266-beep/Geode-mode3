@@ -127,6 +127,7 @@ namespace gro {
 
     void Session::onGameLoaded() {
         log::info("GL {} | {} | {}", glString(GL_VERSION), glString(GL_VENDOR), glString(GL_RENDERER));
+        opt::onGameLoaded();
         if (profiling()) {
             glcount::install();
             if (!m_gpu.init()) log::warn("GPU timer queries are not available");
@@ -337,7 +338,7 @@ namespace gro {
         auto app = CCApplication::sharedApplication();
         env["platform"] = "windows";
         env["swap_interval"] = interval;
-        env["gl_43"] = GLEW_VERSION_4_3 != 0;
+        env["gl_43"] = glString(GL_VERSION) >= "4.3";
         env["fullscreen"] = app->getFullscreen();
         env["gl_finish"] = CCEGLView::get()->m_bShouldCallGLFinish;
         if (interval > 0 || app->getVerticalSyncEnabled()) warnings.push("vsync is on");
@@ -432,11 +433,16 @@ namespace gro {
     void Session::updateOverlay() {
         auto n = static_cast<double>(m_live.frames);
         double frame = m_live.frameMs / n;
+        double cpu = (m_live.frameMs - m_live.swapMs) / n;
+        // 화면 교체를 오래 기다리면 GPU가 밀린 것이고, 그렇지 않으면 CPU가 늦은 것이다. 정확한 값은 프로파일 모드로 잰다.
+        auto limit = CCDirector::get()->getAnimationInterval() * 1000;
+        char const* verdict = frame <= limit * 1.1 ? "at the FPS limit" : cpu >= frame * 0.6 ? "CPU is slow" : "GPU is slow";
         auto text = fmt::format(
-            "{:.0f} FPS | frame {:.2f} ms | cpu {:.2f} | swap {:.2f}\n", 1000 / frame, frame,
-            (m_live.frameMs - m_live.swapMs) / n, m_live.swapMs / n
+            "{:.0f} FPS | frame {:.1f} ms | cpu {:.1f} | wait {:.1f} -> {}\n", 1000 / frame, frame, cpu,
+            m_live.swapMs / n, verdict
         );
-        if (opt::streamEnabled() || opt::parallelEnabled()) text += opt::summary() + "\n";
+        if (opt::anyEnabled()) text += opt::summary();
+        else text += "optimizations are off\n";
         if (profiling()) {
             auto out = std::back_inserter(text);
             if (m_live.gpuFrames) {

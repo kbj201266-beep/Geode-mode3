@@ -13,8 +13,14 @@
 namespace gro {
     class WorkerPool {
     public:
-        explicit WorkerPool(unsigned workers) {
-            for (unsigned i = 0; i < workers; ++i) m_threads.emplace_back([this] { workerLoop(); });
+        // setup은 각 작업 스레드가 시작할 때 그 스레드에서 한 번 불린다
+        explicit WorkerPool(unsigned workers, void (*setup)() = nullptr) {
+            for (unsigned i = 0; i < workers; ++i) {
+                m_threads.emplace_back([this, setup] {
+                    if (setup) setup();
+                    workerLoop();
+                });
+            }
         }
         ~WorkerPool() {
             m_stop.store(true);

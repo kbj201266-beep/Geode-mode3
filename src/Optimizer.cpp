@@ -1,43 +1,79 @@
-// 원본 함수를 그대로 부르면서 비용만 줄이는 최적화들.
-// 그리기 순서, 정점 값, 게임 로직은 다시 구현하지 않는다.
+// 화면과 게임 진행은 그대로 두고 비용만 줄이는 최적화들.
+// 그리기 순서, 정점 값, 게임 로직은 다시 구현하지 않고 원본 함수를 그대로 부른다.
 
 #include "Optimizer.hpp"
 
 #include "AbTuner.hpp"
+#include "AndroidSystem.hpp"
+#include "BatchSort.hpp"
+#include "CrashFlag.hpp"
+#include "QuadCull.hpp"
 #include "Session.hpp"
 #include "WorkerPool.hpp"
 
+#include <Geode/modify/CCParticleSystemQuad.hpp>
+#include <Geode/modify/CCSprite.hpp>
 #include <Geode/modify/CCSpriteBatchNode.hpp>
 #include <Geode/modify/CCTextureAtlas.hpp>
 #include <algorithm>
 #include <chrono>
 #include <optional>
 #include <thread>
-
-#ifdef GEODE_IS_ANDROID
-    #include <dlfcn.h>
-    #include <unistd.h>
-#endif
+#include <unordered_map>
 
 using namespace geode::prelude;
+using namespace gro;
+
+static_assert(sizeof(cull::Quad) == sizeof(ccV3F_C4B_T2F_Quad) && sizeof(cull::Vertex) == sizeof(ccV3F_C4B_T2F));
+static_assert(offsetof(cull::Vertex, r) == offsetof(ccV3F_C4B_T2F, colors));
+static_assert(offsetof(cull::Vertex, u) == offsetof(ccV3F_C4B_T2F, texCoords));
 
 namespace {
     // 이보다 작은 배치는 얻을 것보다 부가 비용이 크다
-    constexpr unsigned int kMinStreamQuads = 64;
-    constexpr unsigned int kMinParallelSprites = 1024;
-    constexpr std::size_t kGrain = 256;
+    constexpr unsigned int kMinQuads = 64;
+    constexpr unsigned int kMinParallelSprites = 768;
+    constexpr std::size_t kGrain = 192;
 
-    gro::AbTuner s_stream;
-    gro::AbTuner s_parallel;
-
+    // 설정은 게임을 켤 때 한 번 읽는다. 꺼져 있으면 훅 자체를 설치하지 않는다.
     bool setting(char const* key) {
         return Mod::get()->getSettingValue<bool>("optimize") && Mod::get()->getSettingValue<bool>(key);
+    }
+    bool cullEnabled() { static bool const v = setting("opt-cull"); return v; }
+    bool streamEnabled() { static bool const v = setting("opt-stream"); return v; }
+    bool multicoreEnabled() { static bool const v = setting("opt-multicore"); return v; }
+    bool sortEnabled() { static bool const v = setting("opt-sort"); return v; }
+#ifdef GEODE_IS_ANDROID
+    bool threadsEnabled() { static bool const v = setting("opt-threads"); return v; }
+    bool perfHintEnabled() { static bool const v = setting("opt-perf-hint"); return v; }
+    android::PerfHint& perfHint() { static android::PerfHint instance; return instance; }
+#else
+    bool threadsEnabled() { return false; }
+    bool perfHintEnabled() { return false; }
+#endif
+
+    AbTuner s_stream;
+    AbTuner s_multicore;
+    CrashFlag s_crashFlag;
+    std::string s_multicoreBlocked; // 비어 있지 않으면 여러 코어를 쓰지 않는 이유
+
+    struct Stats {
+        std::uint64_t frames = 0;
+        std::uint64_t quads = 0;    // 그리라고 요청받은 쿼드
+        std::uint64_t skipped = 0;  // 그중 화면에 영향이 없어 뺀 쿼드
+        std::uint64_t sprites = 0;  // 통째로 건너뛴 단독 스프라이트
+        std::uint64_t sorts = 0;    // 미리 정렬한 횟수
+    };
+    Stats s_window; // summary()가 비운다
+    Stats s_total;  // 레벨에 들어갈 때 비운다
+    void count(std::uint64_t Stats::* field, std::uint64_t n) {
+        s_window.*field += n;
+        s_total.*field += n;
     }
 
     // 튜너가 측정 중일 때만 시간을 잰다. 평소에는 비용이 없다.
     class Probe {
     public:
-        explicit Probe(gro::AbTuner& tuner) : m_tuner(tuner) {
+        explicit Probe(AbTuner& tuner) : m_tuner(tuner) {
             if (tuner.probing()) m_start = std::chrono::steady_clock::now();
         }
         ~Probe() {
@@ -49,150 +85,308 @@ namespace {
         Probe& operator=(Probe const&) = delete;
 
     private:
-        gro::AbTuner& m_tuner;
+        AbTuner& m_tuner;
         std::optional<std::chrono::steady_clock::time_point> m_start;
     };
 
-    gro::WorkerPool& pool() {
+    WorkerPool& pool() {
         // 게임이 종료될 때 스레드를 기다리다 멈추지 않도록 일부러 해제하지 않는다
         static auto* instance = [] {
             int cores = static_cast<int>(std::thread::hardware_concurrency());
+            void (*setup)() = nullptr;
 #ifdef GEODE_IS_ANDROID
-            int most = 2; // 큰 코어가 2~4개뿐이고 메인 스레드와 드라이버도 그중 하나씩 쓴다
-#else
-            int most = 3;
+            // 느린 코어까지 쓰면 그 코어가 끝나기를 기다리게 된다
+            if (auto fast = static_cast<int>(android::fastCores().size()); fast >= 2) cores = fast + 1;
+            if (threadsEnabled()) setup = &android::preferFastCores;
 #endif
-            return new gro::WorkerPool(static_cast<unsigned>(std::clamp(cores - 2, 0, most)));
+            return new WorkerPool(static_cast<unsigned>(std::clamp(cores - 2, 0, 3)), setup);
         }();
         return *instance;
     }
+
+    // 정점 셰이더가 MVP * 위치이고 픽셀 셰이더가 정점 색 * 텍스처인 기본 셰이더일 때만 "안 보임"을 판단할 수 있다
+    CCGLProgram* s_defaultShader = nullptr; // 프레임마다 다시 찾는다
+    bool usesDefaultShader(CCNode* node) {
+        if (!s_defaultShader) {
+            s_defaultShader = CCShaderCache::sharedShaderCache()->programForKey(kCCShader_PositionTextureColor);
+        }
+        return s_defaultShader && node->getShaderProgram() == s_defaultShader;
+    }
+
+    // 지금 그리고 있는 배치 노드. 아틀라스 훅은 이 정보가 있을 때만 쿼드를 뺀다.
+    struct Batch {
+        CCTextureAtlas* atlas = nullptr;
+        cull::Blend blend = cull::Blend::Unknown;
+    };
+    Batch s_batch;
+    bool s_atlasDrawn = false; // 아틀라스 훅이 불리면 true
+
+    struct AtlasState {
+        bool compact = false; // 인덱스 버퍼에 추린 목록이 들어 있다
+        int rest = 0;         // 뺄 것이 거의 없던 배치는 몇 프레임 쉬었다가 다시 본다
+    };
+    std::unordered_map<CCTextureAtlas*, AtlasState> s_atlases;
+    std::vector<GLushort> s_indices;
+
+    void uploadIndices(GLuint buffer, void const* data, std::size_t quads) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+        glBufferData(
+            GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(quads * 6 * sizeof(GLushort)), data, GL_DYNAMIC_DRAW
+        );
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    }
 }
 
-class $modify(StreamAtlas, CCTextureAtlas) {
+class $modify(OptTextureAtlas, CCTextureAtlas) {
     static void onModify(auto& self) {
-        gro::expectHooks(self, { "cocos2d::CCTextureAtlas::drawNumberOfQuads" }, gro::opt::streamEnabled());
+        // 여러 코어 최적화도 배치가 실제로 그려졌는지 확인하는 데 이 훅을 쓴다
+        expectHooks(
+            self, { "cocos2d::CCTextureAtlas::drawNumberOfQuads" }, cullEnabled() || streamEnabled() || multicoreEnabled()
+        );
     }
 
     // 원본은 바뀐 쿼드를 glBufferSubData로 덮어쓴다. GPU가 아직 그 버퍼로 그리고 있으면 드라이버가
-    // CPU를 세운다. 먼저 새 저장소를 받아(orphaning) 채우고 dirty를 내리면 원본은 그리기만 한다.
-    void drawNumberOfQuads(unsigned int n, unsigned int start) {
-        if (!m_bDirty || n < kMinStreamQuads || !m_pQuads || !m_pBuffersVBO[0] || start + n > m_uCapacity) {
-            return CCTextureAtlas::drawNumberOfQuads(n, start);
-        }
-        Probe probe(s_stream);
-        if (s_stream.active()) {
+    // CPU를 세운다. 새 저장소를 받아(orphaning) 채우면 기다리지 않는다. 끝나면 원본은 그리기만 한다.
+    void upload(unsigned int n, unsigned int start, bool orphan) {
+        if (!m_bDirty) return;
+        glBindBuffer(GL_ARRAY_BUFFER, m_pBuffersVBO[0]);
+        if (orphan) {
             auto used = std::min(std::max(m_uTotalQuads, start + n), m_uCapacity);
-            glBindBuffer(GL_ARRAY_BUFFER, m_pBuffersVBO[0]);
             glBufferData(
                 GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * m_uCapacity), nullptr, GL_STREAM_DRAW
             );
             glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * used), m_pQuads);
-            m_bDirty = false; // 버퍼 바인딩은 원본이 다시 하고, 끝날 때 스스로 푼다
         }
+        else {
+            glBufferSubData(
+                GL_ARRAY_BUFFER, static_cast<GLintptr>(sizeof(m_pQuads[0]) * start),
+                static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * n), m_pQuads + start
+            );
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        m_bDirty = false;
+    }
+
+    // 보이는 쿼드의 인덱스를 s_indices에 모은다. 뺄 것이 거의 없으면 nullopt.
+    std::optional<std::size_t> visibleQuads(unsigned int n, unsigned int start, AtlasState& state) {
+        if (state.rest > 0) {
+            --state.rest;
+            return std::nullopt;
+        }
+        kmMat4 projection, modelview, mvp;
+        kmGLGetMatrix(KM_GL_PROJECTION, &projection);
+        kmGLGetMatrix(KM_GL_MODELVIEW, &modelview);
+        kmMat4Multiply(&mvp, &projection, &modelview);
+
+        if (s_indices.size() < n * std::size_t { 6 }) s_indices.resize(n * std::size_t { 6 });
+        auto kept = cull::collectVisible(
+            reinterpret_cast<cull::Quad const*>(m_pQuads), m_pIndices, start, n, cull::Frustum(mvp.mat), s_batch.blend,
+            s_indices.data()
+        );
+        if ((n - kept) * 20 < n) { // 5% 미만
+            state.rest = 15;
+            return std::nullopt;
+        }
+        return kept;
+    }
+
+    void drawNumberOfQuads(unsigned int n, unsigned int start) {
+        s_atlasDrawn = true;
+        bool valid = m_pQuads && m_pIndices && m_pBuffersVBO[0] && m_pBuffersVBO[1] && n && start + n <= m_uCapacity;
+        if (!valid) return CCTextureAtlas::drawNumberOfQuads(n, start);
+
+        bool large = n >= kMinQuads;
+        if (cullEnabled() && large && s_batch.atlas == this) {
+            count(&Stats::quads, n);
+            auto& state = s_atlases[this];
+            if (auto kept = visibleQuads(n, start, state)) {
+                count(&Stats::skipped, n - *kept);
+                if (*kept == 0) return; // 정점은 dirty로 남겨 두었다가 보일 때 올린다
+                Probe probe(s_stream);
+                this->upload(n, start, streamEnabled() && s_stream.active());
+                uploadIndices(m_pBuffersVBO[1], s_indices.data(), *kept);
+                state.compact = true;
+                // 원본이 바인딩과 그리기를 그대로 하되, 추린 인덱스를 처음부터 읽게 한다
+                auto original = std::exchange(m_pIndices, s_indices.data());
+                CCTextureAtlas::drawNumberOfQuads(static_cast<unsigned int>(*kept), 0);
+                m_pIndices = original;
+                return;
+            }
+        }
+        // 추린 인덱스가 남아 있으면 원래대로 되돌린 뒤 그린다
+        if (cullEnabled()) {
+            if (auto it = s_atlases.find(this); it != s_atlases.end() && it->second.compact) {
+                uploadIndices(m_pBuffersVBO[1], m_pIndices, m_uCapacity);
+                it->second.compact = false;
+            }
+        }
+        if (!streamEnabled() || !large || !m_bDirty) return CCTextureAtlas::drawNumberOfQuads(n, start);
+        Probe probe(s_stream);
+        if (s_stream.active()) this->upload(n, start, true);
         CCTextureAtlas::drawNumberOfQuads(n, start);
     }
 };
 
-class $modify(ParallelBatchNode, CCSpriteBatchNode) {
+class $modify(OptBatchNode, CCSpriteBatchNode) {
     static void onModify(auto& self) {
-        gro::expectHooks(self, { "cocos2d::CCSpriteBatchNode::draw" }, gro::opt::parallelEnabled());
+        expectHooks(self, { "cocos2d::CCSpriteBatchNode::draw" }, cullEnabled() || multicoreEnabled());
+        expectHooks(self, { "cocos2d::CCSpriteBatchNode::sortAllChildren" }, sortEnabled());
     }
 
-    // 원본 draw는 자식마다 updateTransform을 부른다. 자식끼리는 서로 다른 스프라이트와 서로 다른 쿼드만
-    // 쓰므로 같은 함수를 여러 스레드에서 먼저 불러 둔다. 이어서 원본이 다시 불러도 dirty가 내려가 있어 바로 끝난다.
     void draw() {
-        auto kids = m_pChildren ? m_pChildren->data : nullptr;
-        if (!kids || kids->num < kMinParallelSprites || !m_pobTextureAtlas || !m_pobTextureAtlas->getTotalQuads()) {
-            return CCSpriteBatchNode::draw();
+        if (!m_pobTextureAtlas || !m_pobTextureAtlas->getTotalQuads()) return CCSpriteBatchNode::draw();
+
+        Batch batch;
+        if (cullEnabled() && usesDefaultShader(this)) {
+            batch = { m_pobTextureAtlas, cull::blendOf(m_blendFunc.src, m_blendFunc.dst) };
         }
-        Probe probe(s_parallel);
-        if (s_parallel.active()) {
-            pool().parallelFor(kids->num, kGrain, [kids](std::size_t begin, std::size_t end) {
-                for (auto i = begin; i < end; ++i) static_cast<CCNode*>(kids->arr[i])->updateTransform();
-            });
+        auto outer = std::exchange(s_batch, batch);
+        if (multicoreEnabled() && s_multicoreBlocked.empty() && m_pChildren && m_pChildren->data
+            && m_pChildren->data->num >= kMinParallelSprites) {
+            this->drawMulticore(m_pChildren->data);
         }
+        else {
+            CCSpriteBatchNode::draw();
+        }
+        s_batch = outer;
+    }
+
+    // 원본 draw는 자식마다 updateTransform을 부른 뒤 아틀라스를 그린다. 자식끼리는 서로 다른 스프라이트와 서로 다른
+    // 쿼드만 쓰므로 같은 함수를 여러 스레드에서 부르고, 원본은 자식이 없는 것처럼 보고 그리기만 하게 한다.
+    void drawMulticore(ccArray* kids) {
+        Probe probe(s_multicore);
+        if (!s_multicore.active()) return CCSpriteBatchNode::draw();
+
+        s_crashFlag.set(CrashFlag::Inside);
+        pool().parallelFor(kids->num, kGrain, [kids](std::size_t begin, std::size_t end) {
+            for (auto i = begin; i < end; ++i) static_cast<CCNode*>(kids->arr[i])->updateTransform();
+        });
+        s_crashFlag.set(CrashFlag::Idle);
+
+        // 자식 목록을 비워도 원본이 정말 그리는지는 아틀라스 훅으로 확인한다. 확인할 수 없으면 원본에 다 맡긴다
+        // (이미 계산해 두었으므로 다시 불러도 금방 끝난다).
+        static bool s_observable = false;
+        static bool s_canHideChildren = true;
+        s_atlasDrawn = false;
+        if (!s_observable || !s_canHideChildren) {
+            CCSpriteBatchNode::draw();
+            s_observable |= s_atlasDrawn;
+            return;
+        }
+        auto num = std::exchange(kids->num, 0);
         CCSpriteBatchNode::draw();
+        kids->num = num;
+        if (!s_atlasDrawn) {
+            s_canHideChildren = false;
+            CCSpriteBatchNode::draw();
+        }
+    }
+
+    // 오브젝트가 화면에 들어오면 원본은 삽입 정렬을 한다. 정렬 기준이 같은 목록을 미리 만들어 두면
+    // 원본은 순서만 확인하고 끝난다. 결과 순서와 그 뒤의 처리는 원본이 정한다.
+    void sortAllChildren() {
+        bool skipped = m_bManualSortChildren && !m_bManualSortAllChildrenDirty;
+        if (m_bReorderChildDirty && !skipped && m_pChildren && m_pChildren->data && m_pChildren->data->num >= kMinQuads) {
+            static NearlySorted<CCObject*> s_sorter;
+            bool changed = s_sorter.sort(m_pChildren->data->arr, m_pChildren->data->num, [](CCObject* child) {
+                auto node = static_cast<CCNode*>(child);
+                return sortKey(node->getZOrder(), node->getOrderOfArrival());
+            });
+            count(&Stats::sorts, changed);
+        }
+        CCSpriteBatchNode::sortAllChildren();
     }
 };
 
-#ifdef GEODE_IS_ANDROID
-namespace {
-    // Android 13(API 33)부터 있는 ADPF Performance Hint API. 낮은 버전에서도 모드가 로드되도록 실행 중에 찾는다.
-    class PerfHint {
-    public:
-        void report(double ms) {
-            if (!m_lib) return;
-            if (int tid = gettid(); tid != m_tid) open(tid); // GL 스레드가 새로 만들어진 경우 포함
-            if (m_session) m_report(m_session, static_cast<int64_t>(ms * 1e6));
-        }
-        bool working() const { return m_session != nullptr; }
-
-    private:
-        void open(int tid) {
-            m_tid = tid;
-            auto getManager = reinterpret_cast<void* (*)()>(dlsym(m_lib, "APerformanceHint_getManager"));
-            auto create = reinterpret_cast<void* (*)(void*, int32_t const*, size_t, int64_t)>(
-                dlsym(m_lib, "APerformanceHint_createSession")
-            );
-            auto close = reinterpret_cast<void (*)(void*)>(dlsym(m_lib, "APerformanceHint_closeSession"));
-            m_report = reinterpret_cast<int (*)(void*, int64_t)>(
-                dlsym(m_lib, "APerformanceHint_reportActualWorkDuration")
-            );
-            if (m_session && close) close(m_session);
-            m_session = nullptr;
-            void* manager = getManager ? getManager() : nullptr;
-            if (!manager || !create || !m_report) return;
-            int32_t id = tid;
-            auto target = static_cast<int64_t>(CCDirector::get()->getAnimationInterval() * 1e9);
-            m_session = create(manager, &id, 1, target > 0 ? target : 16'666'666);
-        }
-
-        void* m_lib = dlopen("libandroid.so", RTLD_NOW);
-        void* m_session = nullptr;
-        int (*m_report)(void*, int64_t) = nullptr;
-        int m_tid = 0;
-    };
-
-    PerfHint& perfHint() {
-        static PerfHint instance;
-        return instance;
+class $modify(OptSprite, CCSprite) {
+    static void onModify(auto& self) {
+        expectHooks(self, { "cocos2d::CCSprite::draw" }, cullEnabled());
     }
-}
-#endif
+
+    // 완전히 투명한 단독 스프라이트(페이드가 끝난 배경, 플래시 등)도 원본은 전체 면적을 GPU로 칠한다
+    void draw() {
+        auto blend = cull::blendOf(m_sBlendFunc.src, m_sBlendFunc.dst);
+        if (cull::transparent(reinterpret_cast<cull::Quad const&>(m_sQuad), blend) && usesDefaultShader(this)) {
+            count(&Stats::sprites, 1);
+            return;
+        }
+        CCSprite::draw();
+    }
+};
+
+class $modify(OptParticles, CCParticleSystemQuad) {
+    static void onModify(auto& self) {
+        expectHooks(self, { "cocos2d::CCParticleSystemQuad::postStep" }, streamEnabled());
+    }
+
+    // 파티클도 매 프레임 같은 버퍼를 덮어쓰므로 같은 이유로 새 저장소를 먼저 받는다
+    void postStep() {
+        if (s_stream.active() && m_pBuffersVBO[0] && m_uTotalParticles) {
+            auto capacity = std::max(m_uTotalParticles, m_uAllocatedParticles);
+            glBindBuffer(GL_ARRAY_BUFFER, m_pBuffersVBO[0]);
+            glBufferData(
+                GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * capacity), nullptr, GL_STREAM_DRAW
+            );
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+        }
+        CCParticleSystemQuad::postStep();
+    }
+};
 
 namespace gro::opt {
-    bool streamEnabled() {
-        static bool const v = setting("opt-stream");
-        return v;
+    void onGameLoaded() {
+        if (!multicoreEnabled()) return;
+
+        // 다른 모드가 이 함수들을 후킹하면 그 모드의 코드가 여러 스레드에서 동시에 돌게 된다
+        for (auto mod : Loader::get()->getAllMods()) {
+            if (mod == Mod::get()) continue;
+            for (auto hook : mod->getHooks()) {
+                auto name = hook->getDisplayName();
+                bool unsafe = name.ends_with("::updateTransform") || name.ends_with("::updateQuad")
+                    || name.find("::nodeToParentTransform") != std::string_view::npos;
+                if (unsafe && hook->isEnabled()) s_multicoreBlocked = fmt::format("not safe with {}", mod->getID());
+            }
+        }
+
+        s_crashFlag.open((Mod::get()->getSaveDir() / "multicore.flag").string());
+        if (s_crashFlag.blocked()) {
+            s_multicoreBlocked = "crashed before";
+            Notification::create("Multi-Core Sprites is off: it crashed last time", NotificationIcon::Warning, 4)->show();
+        }
+        // 설정을 껐다 켜면 다시 시도한다
+        listenForSettingChanges<bool>("opt-multicore", [](bool) { s_crashFlag.set(CrashFlag::Idle); });
+        if (!s_multicoreBlocked.empty()) log::warn("Multi-Core Sprites is off: {}", s_multicoreBlocked);
     }
-    bool parallelEnabled() {
-        static bool const v = setting("opt-parallel");
-        return v;
-    }
-    bool perfHintEnabled() {
-#ifdef GEODE_IS_ANDROID
-        static bool const v = setting("opt-perf-hint");
-        return v;
-#else
-        return false;
-#endif
-    }
-    bool anyEnabled() { return streamEnabled() || parallelEnabled() || perfHintEnabled(); }
 
     void onLevelLoaded() {
         s_stream.restart();
-        s_parallel.restart();
+        s_multicore.restart();
+        s_total = {};
     }
 
     void endFrame() {
-        if (streamEnabled()) s_stream.endFrame(!s_parallel.probing());
-        if (parallelEnabled()) s_parallel.endFrame(!s_stream.probing());
+        s_defaultShader = nullptr;
+        count(&Stats::frames, 1);
+        if (streamEnabled()) s_stream.endFrame(!s_multicore.probing());
+        if (multicoreEnabled() && s_multicoreBlocked.empty()) s_multicore.endFrame(!s_stream.probing());
     }
 
     void reportWork([[maybe_unused]] double cpuMs) {
 #ifdef GEODE_IS_ANDROID
-        if (perfHintEnabled()) perfHint().report(cpuMs);
+        if (threadsEnabled()) {
+            static int s_tid = 0;
+            if (int tid = gettid(); tid != s_tid) { // 게임으로 돌아올 때 GL 스레드가 바뀔 수 있다
+                s_tid = tid;
+                android::preferFastCores();
+            }
+        }
+        if (perfHintEnabled()) perfHint().report(cpuMs, CCDirector::get()->getAnimationInterval() * 1000);
 #endif
+    }
+
+    bool anyEnabled() {
+        return cullEnabled() || streamEnabled() || multicoreEnabled() || sortEnabled() || threadsEnabled()
+            || perfHintEnabled();
     }
 
     matjson::Value toJson() {
@@ -205,17 +399,25 @@ namespace gro::opt {
             v["on_ms"] = t.onMs();
             return v;
         };
+        auto n = static_cast<double>(std::max<std::uint64_t>(s_total.frames, 1));
         auto out = matjson::Value::object();
+        auto cull = matjson::Value::object();
+        cull["enabled"] = cullEnabled();
+        cull["quads"] = static_cast<double>(s_total.quads) / n;
+        cull["skipped_quads"] = static_cast<double>(s_total.skipped) / n;
+        cull["skipped_sprites"] = static_cast<double>(s_total.sprites) / n;
+        out["skip_invisible"] = cull;
         out["stream_upload"] = tuned(streamEnabled(), s_stream);
-        out["parallel_transforms"] = tuned(parallelEnabled(), s_parallel);
-        auto hint = matjson::Value::object();
-        hint["enabled"] = perfHintEnabled();
+        out["multicore_sprites"] = tuned(multicoreEnabled(), s_multicore);
+        out["multicore_sprites"]["blocked"] = s_multicoreBlocked;
+        auto sort = matjson::Value::object();
+        sort["enabled"] = sortEnabled();
+        sort["sorts"] = static_cast<double>(s_total.sorts) / n;
+        out["fast_sort"] = sort;
 #ifdef GEODE_IS_ANDROID
-        hint["in_use"] = perfHintEnabled() && perfHint().working();
-#else
-        hint["in_use"] = false;
+        out["fast_cores"] = threadsEnabled() ? static_cast<int>(android::fastCores().size()) : 0;
+        out["perf_hint"] = perfHintEnabled() && perfHint().working();
 #endif
-        out["perf_hint"] = hint;
         return out;
     }
 
@@ -225,8 +427,19 @@ namespace gro::opt {
             if (!t.decided()) return "measuring";
             return fmt::format("{} ({:.2f} -> {:.2f} ms)", t.chosen() ? "in use" : "not faster", t.offMs(), t.onMs());
         };
-        return fmt::format(
-            "stream {} | parallel {}", state(streamEnabled(), s_stream), state(parallelEnabled(), s_parallel)
+        auto w = std::exchange(s_window, {});
+        auto n = static_cast<double>(std::max<std::uint64_t>(w.frames, 1));
+        std::string out;
+        if (cullEnabled()) {
+            out += fmt::format(
+                "skipped {:.0f} of {:.0f} batch quads, {:.0f} sprites\n", static_cast<double>(w.skipped) / n,
+                static_cast<double>(w.quads) / n, static_cast<double>(w.sprites) / n
+            );
+        }
+        out += fmt::format("uploads {}\n", state(streamEnabled(), s_stream));
+        out += fmt::format(
+            "multi-core {}\n", s_multicoreBlocked.empty() ? state(multicoreEnabled(), s_multicore) : s_multicoreBlocked
         );
+        return out;
     }
 }
