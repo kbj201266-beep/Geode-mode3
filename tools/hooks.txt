@@ -34,3 +34,6 @@ profile | all     | cocos2d::CCTextureAtlas       | void drawNumberOfQuads(unsig
 profile | all     | cocos2d::CCParticleSystemQuad | virtual void draw()
 opt     | all     | cocos2d::CCTextureAtlas       | void drawNumberOfQuads(unsigned int, unsigned int)
 opt     | all     | cocos2d::CCSpriteBatchNode    | virtual void draw()
+opt     | all     | cocos2d::CCSpriteBatchNode    | virtual void sortAllChildren()
+opt     | all     | cocos2d::CCSprite             | virtual void draw()
+opt     | all     | cocos2d::CCParticleSystemQuad | virtual void postStep()
