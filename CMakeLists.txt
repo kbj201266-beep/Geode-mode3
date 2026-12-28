@@ -3,7 +3,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-project(RenderOptimizer VERSION 0.4.0)
+project(RenderOptimizer VERSION 0.6.0)
 
 if (NOT DEFINED ENV{GEODE_SDK})
     message(FATAL_ERROR "GEODE_SDK 환경 변수를 Geode SDK v6.2.0 경로로 설정하세요")

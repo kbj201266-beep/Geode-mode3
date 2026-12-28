@@ -5,8 +5,13 @@ Makes heavy levels cheaper to draw without changing how they look:
 - Skips sprites that are fully transparent, hidden or outside the screen
 - Updates large sprite batches on several CPU cores
 - Sorts layers faster when many objects appear at once
+- Does not send sprite data again when it did not change
 - Avoids waiting for the GPU when sprites and particles change
 - Keeps the game on the fast CPU cores (Android)
+
+**Particle Amount** is an optional setting that creates fewer particles. It is at 100% by default.
+
+If the game closes inside a level, Android's reason is shown at the next start and risky optimizations are turned off step by step.
 
 It also includes a profiler and a repeatable benchmark so you can check the effect yourself.
 
