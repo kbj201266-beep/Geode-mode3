@@ -1,0 +1,165 @@
+// 안 보이는 쿼드를 빼고 그린 화면이 원본과 픽셀까지 같은지 실제 OpenGL ES 2로 비교한다.
+// g++ -std=c++23 -O2 tests/test_gl.cpp -lEGL -lGLESv2 && EGL_PLATFORM=surfaceless ./a.out
+#include "../src/QuadCull.hpp"
+
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+using namespace gro::cull;
+static constexpr int W = 960, H = 540;
+
+static void require(bool ok, char const* what) {
+    if (ok) return;
+    std::printf("FAIL %s (gl 0x%x, egl 0x%x)\n", what, glGetError(), eglGetError());
+    std::exit(1);
+}
+static GLuint shader(GLenum type, char const* text) {
+    auto s = glCreateShader(type);
+    glShaderSource(s, 1, &text, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    require(ok, "셰이더");
+    return s;
+}
+static double ms(auto from) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+}
+
+int main() {
+    auto display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    require(eglInitialize(display, nullptr, nullptr), "EGL");
+    eglBindAPI(EGL_OPENGL_ES_API);
+    EGLint const configAttr[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE };
+    EGLConfig config;
+    EGLint found = 0;
+    eglChooseConfig(display, configAttr, &config, 1, &found);
+    require(found, "EGL config");
+    EGLint const contextAttr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    auto context = eglCreateContext(display, config, nullptr, contextAttr);
+    require(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context), "EGL context");
+    std::printf("%s | %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
+
+    // cocos2d-x의 ccPositionTextureColor 셰이더와 같은 계산
+    auto program = glCreateProgram();
+    glAttachShader(program, shader(GL_VERTEX_SHADER,
+        "attribute vec4 a_position; attribute vec2 a_texCoord; attribute vec4 a_color; uniform mat4 u_mvp;"
+        "varying lowp vec4 v_color; varying mediump vec2 v_uv;"
+        "void main() { gl_Position = u_mvp * a_position; v_color = a_color; v_uv = a_texCoord; }"));
+    glAttachShader(program, shader(GL_FRAGMENT_SHADER,
+        "precision lowp float; varying vec4 v_color; varying mediump vec2 v_uv; uniform sampler2D t;"
+        "void main() { gl_FragColor = v_color * texture2D(t, v_uv); }"));
+    char const* names[] = { "a_position", "a_color", "a_texCoord" };
+    for (GLuint i = 0; i < 3; ++i) glBindAttribLocation(program, i, names[i]);
+    glLinkProgram(program);
+    glUseProgram(program);
+
+    std::mt19937 rng(1);
+    auto rnd = [&](float a, float b) { return a + (b - a) * float(rng() % 100001) / 100000.f; };
+
+    GLuint tex[2], fbo, vbo, ibo;
+    glGenTextures(2, tex);
+    std::vector<std::uint8_t> texels(64 * 64 * 4);
+    for (auto& t : texels) t = std::uint8_t(rng());
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
+    require(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "FBO");
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glViewport(0, 0, W, H);
+    glEnable(GL_BLEND);
+    glGenBuffers(1, &vbo);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    for (GLuint i = 0; i < 3; ++i) glEnableVertexAttribArray(i);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, x)));
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, r)));
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, u)));
+
+    struct Mode { GLenum src, dst; char const* name; };
+    Mode const modes[] = {
+        { GL_ONE, GL_ONE_MINUS_SRC_ALPHA, "normal" }, { GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, "alpha" },
+        { GL_SRC_ALPHA, GL_ONE, "additive" }, { GL_ONE, GL_ONE, "additive premultiplied" },
+        { GL_DST_COLOR, GL_ZERO, "multiply" },
+    };
+    std::size_t total = 0, kept = 0;
+    double fullMs = 0, culledMs = 0, testMs = 0;
+    std::vector<std::uint8_t> a(W * H * 4), b(W * H * 4);
+
+    for (int round = 0; round < 100; ++round) {
+        auto const& mode = modes[round % 5];
+        std::size_t n = 2000;
+        std::vector<Quad> quads(n);
+        for (auto& q : quads) {
+            float cx = rnd(-400, 1400), cy = rnd(-300, 850), s = rnd(1, 40), r = rnd(0, 6.283f);
+            if (rng() % 10 == 0) s = 0;                 // 숨긴 스프라이트
+            if (rng() % 200 == 0) s = 900;              // 화면을 덮는 큰 스프라이트
+            std::uint8_t alpha = rng() % 3 ? std::uint8_t(rng()) : 0;
+            bool premultiplied = rng() % 4 != 0;
+            std::uint8_t c[3];
+            for (auto& v : c) v = std::uint8_t(premultiplied ? rng() % 256 * alpha / 255 : rng());
+            for (int k = 0; k < 4; ++k) {               // tl, bl, tr, br
+                float x = (k & 2 ? s : -s), y = (k & 1 ? -s : s);
+                q.v[k] = { cx + x * std::cos(r) - y * std::sin(r), cy + x * std::sin(r) + y * std::cos(r), 0,
+                    c[0], c[1], c[2], alpha, float(k >> 1), float(k & 1) };
+            }
+            if (rng() % 50 == 0) q.v[rng() % 4].a = 255; // 꼭짓점마다 색이 다른 경우
+        }
+        std::vector<std::uint16_t> indices;
+        for (std::size_t i = 0; i < n; ++i) for (int k : { 0, 1, 2, 3, 2, 1 }) indices.push_back(std::uint16_t(i * 4 + k));
+
+        // 이동, 회전, 확대가 들어간 카메라. 절반은 원근 투영(cocos 기본값).
+        float zoom = rnd(0.5f, 2), rot = rnd(-0.5f, 0.5f), co = std::cos(rot) * zoom, si = std::sin(rot) * zoom;
+        float persp = round % 2 ? 1 / 600.f : 0;
+        float sx = 2.f / W, sy = 2.f / H, tx = rnd(-1.5f, -0.5f), ty = rnd(-1.5f, -0.5f);
+        float mvp[16] = { co * sx, si * sy, 0, persp * 0.1f, -si * sx, co * sy, 0, persp * 0.05f, 0, 0, 0, -persp, tx, ty, 0, 1 };
+
+        glUniformMatrix4fv(glGetUniformLocation(program, "u_mvp"), 1, GL_FALSE, mvp);
+        glBlendFunc(mode.src, mode.dst);
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(n * sizeof(Quad)), quads.data(), GL_STREAM_DRAW);
+
+        auto draw = [&](std::vector<std::uint16_t> const& idx, std::size_t count, std::vector<std::uint8_t>& out) {
+            glClearColor(0.3f, 0.5f, 0.7f, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(count * 12), idx.data(), GL_DYNAMIC_DRAW);
+            glFinish();
+            auto start = std::chrono::steady_clock::now();
+            if (count) glDrawElements(GL_TRIANGLES, GLsizei(count * 6), GL_UNSIGNED_SHORT, nullptr);
+            glFinish();
+            double t = ms(start);
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+            return t;
+        };
+        fullMs += draw(indices, n, a);
+        std::vector<std::uint16_t> visible(n * 6);
+        auto start = std::chrono::steady_clock::now();
+        auto count = collectVisible(quads.data(), indices.data(), 0, n, Frustum(mvp), blendOf(mode.src, mode.dst), visible.data());
+        testMs += ms(start);
+        culledMs += draw(visible, count, b);
+        total += n;
+        kept += count;
+        if (a != b) {
+            std::size_t diff = 0;
+            for (std::size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
+            std::printf("FAIL 장면 %d (%s): %zu 바이트 다름\n", round, mode.name, diff);
+            return 1;
+        }
+    }
+    require(glGetError() == GL_NO_ERROR, "GL 오류 없음");
+    std::printf("ok   장면 100개 픽셀 일치 | 쿼드 %zu개 중 %.0f%% 제외 | 검사 비용 쿼드 1만 개당 %.3f ms\n",
+        total, 100.0 * double(total - kept) / double(total), testMs / double(total) * 10000);
+    std::printf("     그리기 시간(이 컴퓨터) %.2f -> %.2f ms/장면\n", fullMs / 100, culledMs / 100);
+}

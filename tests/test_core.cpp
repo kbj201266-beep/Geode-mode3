@@ -1,11 +1,15 @@
 // 게임 없이 돌릴 수 있는 부분(통계 계산, 스코프 타이머)의 검증.
 #include "../src/AbTuner.hpp"
+#include "../src/BatchSort.hpp"
 #include "../src/FrameStats.hpp"
 #include "../src/Profiler.hpp"
+#include "../src/QuadCull.hpp"
 #include "../src/WorkerPool.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <random>
 #include <thread>
 
 static void check(bool ok, char const* what) {
@@ -92,4 +96,72 @@ int main() {
         check(std::ranges::all_of(big, [](int h) { return h == 1; }), "스레드 풀: 큰 작업");
     }
     { WorkerPool none(0); int n = 0; none.parallelFor(10, 2, [&](std::size_t b, std::size_t e) { n += int(e - b); }); check(n == 10, "작업자 0개"); }
+
+    // 정렬: 원본(cocos)의 삽입 정렬과 같은 순서여야 한다
+    {
+        struct Node { int z; unsigned arrival; };
+        std::mt19937 rng(7);
+        bool same = true, untouched = true;
+        for (int round = 0; round < 3000 && same; ++round) {
+            std::vector<Node> nodes(rng() % 200);
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                // 앞 80%는 정렬되어 있고 뒤에 새 오브젝트가 붙은 상황, 음수 z와 겹치는 키 포함
+                nodes[i] = { int(rng() % 9) - 4, round % 3 ? unsigned(i) : unsigned(rng() % 20) };
+            }
+            auto before = [](Node const& a, Node const& b) { return a.z < b.z || (a.z == b.z && a.arrival < b.arrival); };
+            std::stable_sort(nodes.begin(), nodes.begin() + nodes.size() * 8 / 10, before);
+            std::vector<Node*> ours, original;
+            for (auto& node : nodes) ours.push_back(&node);
+            original = ours;
+            for (std::size_t i = 1; i < original.size(); ++i) {
+                auto item = original[i];
+                auto j = i;
+                for (; j > 0 && before(*item, *original[j - 1]); --j) original[j] = original[j - 1];
+                original[j] = item;
+            }
+            static NearlySorted<Node*> sorter;
+            auto key = [](Node* node) { return sortKey(node->z, node->arrival); };
+            sorter.sort(ours.data(), ours.size(), key);
+            same = ours == original;
+            untouched &= !sorter.sort(ours.data(), ours.size(), key);
+        }
+        check(same, "정렬: 원본 삽입 정렬과 같은 순서");
+        check(untouched, "정렬: 이미 정렬된 배열은 건드리지 않음");
+        check(sortKey(-1, 0xffffffffu) < sortKey(0, 0) && sortKey(0, 0xffffffffu) < sortKey(1, 0), "정렬: zOrder가 우선");
+    }
+
+    // 안 보이는 쿼드 빼기 (픽셀 비교는 test_gl.cpp)
+    {
+        using namespace cull;
+        static_assert(sizeof(Quad) == 96);
+        auto quad = [](float x, float y, float size, std::uint8_t c, std::uint8_t a) {
+            Quad q {};
+            for (int i = 0; i < 4; ++i) q.v[i] = { x + size * float(i & 1), y + size * float(i >> 1), 0, c, c, c, a, 0, 0 };
+            return q;
+        };
+        float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+        Frustum f(identity);
+        check(!f.outside(quad(-0.5f, -0.5f, 1, 9, 9)), "화면 안");
+        check(!f.outside(quad(-50, -50, 100, 9, 9)), "화면을 완전히 덮는 큰 쿼드");
+        check(!f.outside(quad(0.99f, 0, 5, 9, 9)) && !f.outside(quad(1.001f, 0, 5, 9, 9)), "가장자리에 걸친 쿼드는 남김");
+        check(f.outside(quad(1.1f, 0, 1, 9, 9)) && f.outside(quad(-3, 0, 1, 9, 9)), "좌우 바깥");
+        check(f.outside(quad(0, 1.1f, 1, 9, 9)) && f.outside(quad(0, -3, 1, 9, 9)), "위아래 바깥");
+        check(!f.outside(quad(std::numeric_limits<float>::quiet_NaN(), 0, 1, 9, 9)), "NaN은 원본에 맡김");
+        check(collapsed(quad(0, 0, 0, 9, 9)) && !collapsed(quad(0, 0, 0.001f, 9, 9)), "넓이 0");
+
+        auto normal = blendOf(1, 0x303), alpha = blendOf(0x302, 0x303), add = blendOf(0x302, 1), addPre = blendOf(1, 1);
+        check(transparent(quad(0, 0, 1, 0, 0), normal) && transparent(quad(0, 0, 1, 0, 0), addPre), "투명: 미리 곱한 색");
+        check(!transparent(quad(0, 0, 1, 9, 0), normal) && !transparent(quad(0, 0, 1, 9, 0), addPre), "알파 0이라도 색이 더해지면 남김");
+        check(transparent(quad(0, 0, 1, 9, 0), alpha) && transparent(quad(0, 0, 1, 9, 0), add), "투명: 알파 0");
+        check(!transparent(quad(0, 0, 1, 9, 1), alpha), "알파 1은 남김");
+        check(!transparent(quad(0, 0, 1, 0, 0), blendOf(1, 0)) && !transparent(quad(0, 0, 1, 0, 0), blendOf(0x306, 0)),
+            "배경을 지우거나 곱하는 블렌드는 남김");
+
+        std::vector<Quad> quads { quad(0, 0, 1, 9, 9), quad(5, 0, 1, 9, 9), quad(0, 0, 1, 0, 0), quad(-1, 0, 1, 9, 9), quad(0, 0, 0, 9, 9) };
+        std::vector<std::uint16_t> in, out(quads.size() * 6);
+        for (std::uint16_t i = 0; i < quads.size(); ++i) for (int k : { 0, 1, 2, 3, 2, 1 }) in.push_back(std::uint16_t(i * 4 + k));
+        check(collectVisible(quads.data(), in.data(), 0, 5, f, normal, out.data()) == 2, "보이는 쿼드 수");
+        check(std::equal(out.begin(), out.begin() + 6, in.begin()) && std::equal(out.begin() + 6, out.begin() + 12, in.begin() + 18), "순서와 인덱스 유지");
+        check(collectVisible(quads.data(), in.data(), 3, 2, f, normal, out.data()) == 1 && out[0] == 12, "start부터 세기");
+    }
 }
