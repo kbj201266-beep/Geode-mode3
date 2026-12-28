@@ -9,19 +9,40 @@ Geometry Dash 2.2091 (Windows 64비트, 안드로이드 32/64비트) / Geode v6.
 
 ## 최적화
 
-| 설정 | 하는 일 | 기본값 |
-|---|---|---|
-| `Streamed Uploads` | 바뀐 쿼드를 새 버퍼에 써서 GPU가 이전 버퍼를 다 쓸 때까지 CPU가 기다리지 않게 함 | 켬 |
-| `Parallel Transforms` | 스프라이트 1024개 이상인 배치의 원본 `updateTransform`을 여러 코어에서 미리 실행 | 끔 |
-| `Performance Hint` | 안드로이드 13 이상에서 프레임당 CPU 시간을 시스템에 알려 클럭을 맞추게 함 | 켬 |
+모두 기본으로 켜져 있습니다. 화면에 나오는 그림은 바꾸지 않습니다(이펙트 삭제, 해상도 저하 없음).
 
-- 앞의 두 가지는 레벨에 들어갈 때마다 켠 프레임과 끈 프레임을 번갈아 재고, **3% 이상 빠를 때만** 사용합니다.
-  결과는 화면 표시와 벤치마크 JSON의 `optimizations`에 나옵니다.
-- `Parallel Transforms`는 게임 코드를 메인 스레드 밖에서 부릅니다. 스프라이트를 바꾸는 다른 모드와 함께 쓰면
-  크래시가 날 수 있어 기본으로 꺼 두었습니다.
+| 설정 | 하는 일 |
+|---|---|
+| `Skip Invisible Sprites` | 완전히 투명하거나, 숨겨졌거나, 화면 밖에 있는 스프라이트를 GPU로 보내지 않음 |
+| `Multi-Core Sprites` | 스프라이트 768개 이상인 배치의 위치·회전 계산을 여러 CPU 코어로 나눔 |
+| `Faster Layer Sorting` | 오브젝트가 한꺼번에 화면에 들어올 때의 레이어 정렬을 빠르게 함 |
+| `Streamed Uploads` | 스프라이트와 파티클을 새 버퍼에 써서 CPU가 GPU를 기다리지 않게 함 |
+| `Use Fast Cores` | (안드로이드) 게임 스레드를 빠른 코어에 두고 우선순위를 올림 |
+| `Performance Hint` | (안드로이드 13 이상) 프레임당 CPU 시간을 시스템에 알려 클럭을 맞추게 함 |
+
+- `Multi-Core Sprites`와 `Streamed Uploads`는 켠 프레임과 끈 프레임을 번갈아 재고 **3% 이상 빠를 때만** 씁니다.
+- `Multi-Core Sprites`는 게임 코드를 여러 스레드에서 부릅니다. 같은 함수를 바꾸는 다른 모드가 있으면 쓰지 않고,
+  그 구간에서 게임이 죽으면 다음 실행부터 스스로 꺼집니다. 설정을 껐다 켜고 재시작하면 다시 시도합니다.
 - `Enable Optimizations`를 끄고 재시작하면 최적화 훅이 아예 설치되지 않습니다. 문제가 생겼을 때의 안전 모드이자 비교용 원본입니다.
 
+### 검증한 것
+
+- `tests/test_gl.cpp`: 안 보이는 쿼드를 뺀 그림이 원본과 픽셀까지 같은지 실제 OpenGL ES로 비교 (무작위 장면 100개)
+- `tests/test_core.cpp`: 정렬 결과가 원본의 삽입 정렬과 같은지, 스레드 풀이 빠뜨리거나 겹치지 않는지 등
+
+정렬을 미리 하고 배치 계산을 나누는 아이디어는 [AlgebraDash](https://github.com/cgytrus/AlgebraDash)(MIT)를 참고했으며, 코드는 가져오지 않았습니다.
+
 ## 빌드
+
+### GitHub에서 자동 빌드 (PC 불필요)
+
+`.github/workflows/build.yml`이 Geode 공식 액션으로 Windows, 안드로이드 32/64비트를 빌드합니다.
+
+1. 저장소에 소스 zip(`render-optimizer-v*.zip`) 또는 압축을 푼 소스 파일을 올립니다. 둘 다 있으면 zip을 씁니다.
+2. `.github/workflows/build.yml`을 추가합니다. 추가하면 바로 빌드가 시작됩니다.
+3. **Actions** 탭의 완료된 실행에서 **Build Output**을 받아 압축을 풀면 `.geode` 파일이 나옵니다.
+
+### 직접 빌드
 
 필요한 것: Geode SDK **v6.2.0**(v5는 GD 2.2081 전용이라 쓸 수 없음), Geode CLI, CMake 3.25 이상.
 Windows는 Visual Studio 2022, 안드로이드는 Android NDK가 필요합니다. Geode v6이 C++23을 요구합니다.

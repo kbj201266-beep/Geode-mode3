@@ -6,9 +6,9 @@
 	},
 	"id": "gdro.render-optimizer",
 	"name": "Render Optimizer",
-	"version": "v0.3.0",
+	"version": "v0.4.0",
 	"developer": "GDRO",
-	"description": "Faster sprite uploads with a built-in profiler and benchmark",
+	"description": "Skips invisible sprites, uses more CPU cores and includes a profiler and benchmark",
 	"tags": [
 		"performance",
 		"utility"
@@ -25,6 +25,30 @@
 			"default": true,
 			"requires-restart": true
 		},
+		"opt-cull": {
+			"type": "bool",
+			"name": "Skip Invisible Sprites",
+			"description": "Does not send sprites to the GPU that are <cy>fully transparent</c>, hidden or outside the screen. The picture stays the same.",
+			"default": true,
+			"requires-restart": true,
+			"enable-if": "optimize"
+		},
+		"opt-multicore": {
+			"type": "bool",
+			"name": "Multi-Core Sprites",
+			"description": "Updates large sprite batches on several CPU cores. Only used where it is faster, and turned off by itself after a <cr>crash</c>. Turn this off and on again to retry.",
+			"default": true,
+			"requires-restart": true,
+			"enable-if": "optimize"
+		},
+		"opt-sort": {
+			"type": "bool",
+			"name": "Faster Layer Sorting",
+			"description": "Speeds up ordering objects by layer when many of them enter the screen at once.",
+			"default": true,
+			"requires-restart": true,
+			"enable-if": "optimize"
+		},
 		"opt-stream": {
 			"type": "bool",
 			"name": "Streamed Uploads",
@@ -33,13 +57,16 @@
 			"requires-restart": true,
 			"enable-if": "optimize"
 		},
-		"opt-parallel": {
+		"opt-threads": {
 			"type": "bool",
-			"name": "Parallel Transforms (Experimental)",
-			"description": "Updates large sprite batches on several CPU cores. Only used where it is faster. <cr>May crash</c> together with mods that change sprites.",
-			"default": false,
+			"name": "Use Fast Cores",
+			"description": "Keeps the game on the faster CPU cores and raises its thread priority.",
+			"default": true,
 			"requires-restart": true,
-			"enable-if": "optimize"
+			"enable-if": "optimize",
+			"platforms": [
+				"android"
+			]
 		},
 		"opt-perf-hint": {
 			"type": "bool",

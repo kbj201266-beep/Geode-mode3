@@ -1,8 +1,16 @@
 # Render Optimizer
 
-Reduces the CPU cost of sending sprites to the GPU, and includes a profiler and a repeatable benchmark so you can check the effect yourself.
+Makes heavy levels cheaper to draw without changing how they look:
 
-Physics, hitboxes, input and TPS are not changed. Each optimization is measured in every level and only used where it is faster.
+- Skips sprites that are fully transparent, hidden or outside the screen
+- Updates large sprite batches on several CPU cores
+- Sorts layers faster when many objects appear at once
+- Avoids waiting for the GPU when sprites and particles change
+- Keeps the game on the fast CPU cores (Android)
+
+It also includes a profiler and a repeatable benchmark so you can check the effect yourself.
+
+Physics, hitboxes, input and TPS are not changed. Multi-core updates and streamed uploads are measured in every level and only used where they are faster.
 
 - **Windows:** press F9 to benchmark, F8 for stats
 - **Android:** use the Bench and Stats buttons in the pause menu
