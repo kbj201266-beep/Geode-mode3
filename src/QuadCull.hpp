@@ -79,19 +79,98 @@ namespace gro::cull {
             & (o.y == q.v[1].y) & (o.y == q.v[2].y) & (o.y == q.v[3].y);
     }
 
+    // 쿼드 하나가 화면에 아무 영향이 없는가. 위의 세 검사와 같은 결과를 네 꼭짓점 한꺼번에 계산한다.
+    class Invisible {
+    public:
+        Invisible(Frustum const& frustum, Blend blend) : m_frustum(frustum), m_blend(blend) {
+#if defined(__clang__) || defined(__GNUC__)
+            // 투명도로 판단할 수 없는 블렌드에서는 어떤 색도 0이 되지 않게 1을 섞는다
+            m_colorMask = splat(blend == Blend::AlphaScaled ? 0xff000000u : 0xffffffffu);
+            m_colorBias = splat(blend == Blend::Unknown ? 1u : 0u);
+#endif
+        }
+
+        bool operator()(Quad const& q) const {
+#if defined(__clang__) || defined(__GNUC__)
+            Float4 r0 = load(q.v[0]), r1 = load(q.v[1]), r2 = load(q.v[2]), r3 = load(q.v[3]);
+            // 꼭짓점마다 (x, y, z, 색)으로 읽은 것을 x끼리, y끼리, z끼리, 색끼리 모은다
+            Float4 xy01 = __builtin_shufflevector(r0, r1, 0, 4, 1, 5), zc01 = __builtin_shufflevector(r0, r1, 2, 6, 3, 7);
+            Float4 xy23 = __builtin_shufflevector(r2, r3, 0, 4, 1, 5), zc23 = __builtin_shufflevector(r2, r3, 2, 6, 3, 7);
+            Float4 x = __builtin_shufflevector(xy01, xy23, 0, 1, 4, 5), y = __builtin_shufflevector(xy01, xy23, 2, 3, 6, 7);
+            Float4 z = __builtin_shufflevector(zc01, zc23, 0, 1, 4, 5);
+            auto color = reinterpret_cast<Uint4>(__builtin_shufflevector(zc01, zc23, 2, 3, 6, 7));
+
+            Int4 collapsed = (x == __builtin_shufflevector(x, x, 0, 0, 0, 0)) & (y == __builtin_shufflevector(y, y, 0, 0, 0, 0));
+            Int4 transparent = ((color & m_colorMask) | m_colorBias) == splat(0u);
+            auto side = [&](int i) -> Int4 {
+                auto const& p = m_frustum.p[i];
+                return p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0f;
+            };
+            return all(collapsed) | all(transparent) | all(side(0)) | all(side(1)) | all(side(2)) | all(side(3));
+#else
+            return collapsed(q) || transparent(q, m_blend) || m_frustum.outside(q);
+#endif
+        }
+
+    private:
+        Frustum const& m_frustum;
+        Blend m_blend;
+#if defined(__clang__) || defined(__GNUC__)
+        // NEON과 SSE로 똑같이 번역되는 컴파일러 확장
+        using Float4 = float __attribute__((vector_size(16)));
+        using Int4 = std::int32_t __attribute__((vector_size(16)));
+        using Uint4 = std::uint32_t __attribute__((vector_size(16)));
+        Uint4 m_colorMask, m_colorBias;
+
+        static Uint4 splat(std::uint32_t v) { return Uint4 { v, v, v, v }; }
+        static Float4 load(Vertex const& v) {
+            Float4 out;
+            std::memcpy(&out, &v, sizeof(out));
+            return out;
+        }
+        static bool all(Int4 mask) {
+            std::uint64_t half[2];
+            std::memcpy(half, &mask, sizeof(half));
+            return (half[0] & half[1]) == ~std::uint64_t { 0 };
+        }
+#endif
+    };
+
     // [start, start + n) 중 보이는 쿼드의 인덱스(쿼드당 6개)를 out에 차례로 복사하고 쿼드 수를 돌려준다.
     // 원래 인덱스를 그대로 옮기므로 삼각형을 나누는 방향도 원본과 같다.
     inline std::size_t collectVisible(
         Quad const* quads, std::uint16_t const* indices, std::size_t start, std::size_t n, Frustum const& frustum,
         Blend blend, std::uint16_t* out
     ) {
+        Invisible const invisible(frustum, blend);
         std::size_t kept = 0;
         for (std::size_t i = start; i < start + n; ++i) {
-            auto const& q = quads[i];
-            // 항상 복사하고 보일 때만 전진한다. 보임/안 보임이 섞여 있어도 분기 예측 실패가 적다.
+            // 항상 복사하고 보일 때만 전진한다. 보임/안 보임이 섞여 있어도 분기 예측 실패가 없다.
             std::memcpy(out + kept * 6, indices + i * 6, 6 * sizeof(std::uint16_t));
-            kept += !(collapsed(q) || transparent(q, blend) || frustum.outside(q));
+            kept += !invisible(quads[i]);
         }
         return kept;
+    }
+
+    // 인덱스 대신 보이는 쿼드 자체를 모은다. out은 n개가 들어갈 만큼 커야 한다.
+    inline std::size_t collectVisible(
+        Quad const* quads, std::size_t n, Frustum const& frustum, Blend blend, Quad* out
+    ) {
+        Invisible const invisible(frustum, blend);
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            out[kept] = quads[i];
+            kept += !invisible(quads[i]);
+        }
+        return kept;
+    }
+
+    // 하나라도 보이는가. 보이는 묶음에서는 금방 끝난다.
+    inline bool anyVisible(Quad const* quads, std::size_t n, Frustum const& frustum, Blend blend) {
+        Invisible const invisible(frustum, blend);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!invisible(quads[i])) return true;
+        }
+        return false;
     }
 }

@@ -2,7 +2,6 @@
 // 목록을 고치면 tools/verify_hooks.py 로 다시 확인할 것.
 
 #include "Optimizer.hpp"
-#include "Quality.hpp"
 #include "Session.hpp"
 
 #include <Geode/modify/CCDirector.hpp>
@@ -101,7 +100,6 @@ class $modify(BasePlayLayer, PlayLayer) {
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
         opt::onLevelLoaded();
-        quality::onLevelLoaded();
         log::info("Level loaded: {} objects", m_objects ? m_objects->count() : 0);
     }
     void resetLevel() {

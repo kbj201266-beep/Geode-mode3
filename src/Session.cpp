@@ -353,8 +353,8 @@ namespace gro {
         if (capped) warnings.push("frame rate reached the game's FPS limit");
         if (avg.size() < 3) warnings.push("fewer than 3 valid runs");
         if (profiling()) warnings.push("profile mode is on");
-        if (quality::resolution() < 100 || quality::particles() < 100) {
-            warnings.push("picture quality is reduced, do not compare with the original");
+        if (quality::particles() < 100) {
+            warnings.push("fewer particles are shown, do not compare with the original");
         }
         if (!m_missingHooks.empty()) warnings.push("some hooks are missing");
 
@@ -376,7 +376,6 @@ namespace gro {
 
         root["renderer"] = opt::anyEnabled() ? "optimized" : "vanilla";
         root["optimizations"] = opt::toJson();
-        root["level_resolution_pct"] = quality::resolution();
         root["particle_amount_pct"] = quality::particles();
         root["mode"] = profiling() ? "profile" : "benchmark";
         root["finished"] = reason;

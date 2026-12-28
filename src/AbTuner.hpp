@@ -12,6 +12,8 @@ namespace gro {
         static constexpr int kSkip = 2;            // 블록 앞부분은 이전 설정의 영향이 남아 버린다
         static constexpr int kBlocks = 8;          // 끔/켬을 4번씩
         static constexpr int kHoldFrames = 600;    // 결정을 유지하는 프레임 수
+        static constexpr int kMaxIdle = 30;        // 잴 대상이 이만큼 없으면 측정을 그만두고
+        static constexpr int kIdleHold = 120;      // 이만큼 쉬었다가 다시 본다
         static constexpr double kMinGain = 0.03;   // 3% 이상 빨라야 켠다
 
         // 이번 프레임에 최적화를 쓸 것인가
@@ -39,7 +41,14 @@ namespace gro {
             bool sampled = m_sampled;
             m_frameMs = 0;
             m_sampled = false;
-            if (!sampled) return; // 대상 작업이 없던 프레임(메뉴 등)은 세지 않는다
+            if (!sampled) { // 대상 작업이 없던 프레임(메뉴 등)은 세지 않는다
+                if (++m_idle >= kMaxIdle) {
+                    m_probing = false; // 다른 튜너가 잴 수 있게 비켜 준다
+                    m_hold = kIdleHold;
+                }
+                return;
+            }
+            m_idle = 0;
 
             if (m_frame % kBlock >= kSkip) {
                 auto side = static_cast<std::size_t>(active());
@@ -62,6 +71,7 @@ namespace gro {
         void beginProbe() {
             m_probing = true;
             m_frame = 0;
+            m_idle = 0;
             m_sum = {};
             m_count = {};
             m_frameMs = 0;
@@ -74,6 +84,7 @@ namespace gro {
         bool m_sampled = false;
         int m_frame = 0;
         int m_hold = 0;
+        int m_idle = 0;
         double m_frameMs = 0;
         std::array<double, 2> m_sum {};
         std::array<int, 2> m_count {};

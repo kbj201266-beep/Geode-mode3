@@ -5,10 +5,10 @@
 
 #include "AbTuner.hpp"
 #include "AndroidSystem.hpp"
+#include "AtlasUploader.hpp"
 #include "BatchSort.hpp"
 #include "CrashFlag.hpp"
 #include "LastExit.hpp"
-#include "QuadCull.hpp"
 #include "Quality.hpp"
 #include "Session.hpp"
 #include "WorkerPool.hpp"
@@ -34,10 +34,10 @@ static_assert(offsetof(cull::Vertex, r) == offsetof(ccV3F_C4B_T2F, colors));
 static_assert(offsetof(cull::Vertex, u) == offsetof(ccV3F_C4B_T2F, texCoords));
 
 namespace {
-    // 이보다 작은 배치는 얻을 것보다 부가 비용이 크다
-    constexpr unsigned int kMinQuads = 64;
-    constexpr unsigned int kMinParallelSprites = 768;
-    constexpr std::size_t kGrain = 192;
+    constexpr unsigned int kMinQuads = AtlasUploader::kMinQuads;
+    // 여러 코어로 나눌 배치. 크기에 따라 얻는 것과 부가 비용이 다르므로 두 무리를 따로 재서 정한다.
+    constexpr unsigned int kMinParallelSprites = 192;
+    constexpr unsigned int kLargeBatch = 768;
 
     // 새 버퍼를 받을 때마다 GPU가 이전 것을 다 쓸 때까지 메모리가 잠시 더 든다. 프레임당 이만큼까지만 허용한다.
 #ifdef GEODE_IS_ANDROID
@@ -64,7 +64,7 @@ namespace {
 #endif
 
     AbTuner s_stream;
-    AbTuner s_multicore;
+    AbTuner s_multicore[2]; // 작은 배치, 큰 배치
     CrashFlag s_crashFlag;
     std::string s_multicoreBlocked; // 비어 있지 않으면 여러 코어를 쓰지 않는 이유
 
@@ -77,18 +77,13 @@ namespace {
     int s_crashStage = AllOn;
     CrashFlag s_levelFlag; // 레벨 안에 있는 동안 켜져 있다
 
-    std::size_t s_streamed = 0; // 이번 프레임에 새로 받은 버퍼 크기
-    bool mayStream(std::size_t bytes) {
-        if (!s_stream.active() || s_crashStage >= AllOff || s_streamed + bytes > kStreamBudget) return false;
-        s_streamed += bytes;
-        return true;
-    }
-
     struct Stats {
         std::uint64_t frames = 0;
-        std::uint64_t quads = 0;    // 그리라고 요청받은 쿼드
-        std::uint64_t skipped = 0;  // 그중 화면에 영향이 없어 뺀 쿼드
-        std::uint64_t sprites = 0;  // 통째로 건너뛴 단독 스프라이트
+        std::uint64_t quads = 0;     // 그리라고 요청받은 쿼드
+        std::uint64_t skipped = 0;   // 그중 화면에 영향이 없어 뺀 쿼드
+        std::uint64_t sent = 0;      // 보낸 정점 데이터 (바이트)
+        std::uint64_t unchanged = 0; // 내용이 같아 보내지 않은 데이터 (바이트)
+        std::uint64_t sprites = 0;   // 통째로 건너뛴 단독 스프라이트와 파티클 묶음
         std::uint64_t sorts = 0;    // 미리 정렬한 횟수
     };
     Stats s_window; // summary()가 비운다
@@ -149,19 +144,15 @@ namespace {
     Batch s_batch;
     bool s_atlasDrawn = false; // 아틀라스 훅이 불리면 true
 
-    struct AtlasState {
-        bool compact = false; // 인덱스 버퍼에 추린 목록이 들어 있다
-        int rest = 0;         // 뺄 것이 거의 없던 배치는 몇 프레임 쉬었다가 다시 본다
-    };
-    std::unordered_map<CCTextureAtlas*, AtlasState> s_atlases;
-    std::vector<GLushort> s_indices;
+    AtlasUploader s_uploader;
+    std::unordered_map<CCTextureAtlas*, AtlasUploader::State> s_atlases;
 
-    void uploadIndices(GLuint buffer, void const* data, std::size_t quads) {
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
-        glBufferData(
-            GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(quads * 6 * sizeof(GLushort)), data, GL_DYNAMIC_DRAW
-        );
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    cull::Frustum currentFrustum() {
+        kmMat4 projection, modelview, mvp;
+        kmGLGetMatrix(KM_GL_PROJECTION, &projection);
+        kmGLGetMatrix(KM_GL_MODELVIEW, &modelview);
+        kmMat4Multiply(&mvp, &projection, &modelview);
+        return cull::Frustum(mvp.mat);
     }
 }
 
@@ -173,87 +164,41 @@ class $modify(OptTextureAtlas, CCTextureAtlas) {
         );
     }
 
-    // 원본은 바뀐 쿼드를 glBufferSubData로 덮어쓴다. GPU가 아직 그 버퍼로 그리고 있으면 드라이버가
-    // CPU를 세운다. 새 저장소를 받아(orphaning) 채우면 기다리지 않는다. 끝나면 원본은 그리기만 한다.
-    void upload(unsigned int n, unsigned int start, bool orphan) {
-        if (!m_bDirty) return;
-        glBindBuffer(GL_ARRAY_BUFFER, m_pBuffersVBO[0]);
-        if (orphan) {
-            auto used = std::min(std::max(m_uTotalQuads, start + n), m_uCapacity);
-            glBufferData(
-                GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * m_uCapacity), nullptr, GL_STREAM_DRAW
-            );
-            glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * used), m_pQuads);
-        }
-        else {
-            glBufferSubData(
-                GL_ARRAY_BUFFER, static_cast<GLintptr>(sizeof(m_pQuads[0]) * start),
-                static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * n), m_pQuads + start
-            );
-        }
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        m_bDirty = false;
-    }
-
-    // 보이는 쿼드의 인덱스를 s_indices에 모은다. 뺄 것이 거의 없으면 nullopt.
-    std::optional<std::size_t> visibleQuads(unsigned int n, unsigned int start, AtlasState& state) {
-        if (state.rest > 0) {
-            --state.rest;
-            return std::nullopt;
-        }
-        kmMat4 projection, modelview, mvp;
-        kmGLGetMatrix(KM_GL_PROJECTION, &projection);
-        kmGLGetMatrix(KM_GL_MODELVIEW, &modelview);
-        kmMat4Multiply(&mvp, &projection, &modelview);
-
-        if (s_indices.size() < n * std::size_t { 6 }) s_indices.resize(n * std::size_t { 6 });
-        auto kept = cull::collectVisible(
-            reinterpret_cast<cull::Quad const*>(m_pQuads), m_pIndices, start, n, cull::Frustum(mvp.mat), s_batch.blend,
-            s_indices.data()
-        );
-        if ((n - kept) * 20 < n) { // 5% 미만
-            state.rest = 15;
-            return std::nullopt;
-        }
-        return kept;
-    }
-
-    std::size_t bufferSize() const { return sizeof(m_pQuads[0]) * m_uCapacity; }
-
+    // 무엇을 보낼지는 AtlasUploader가 정하고, 바인딩과 그리기는 원본이 그대로 한다
     void drawNumberOfQuads(unsigned int n, unsigned int start) {
         s_atlasDrawn = true;
-        bool valid = m_pQuads && m_pIndices && m_pBuffersVBO[0] && m_pBuffersVBO[1] && n && start + n <= m_uCapacity;
-        if (!valid) return CCTextureAtlas::drawNumberOfQuads(n, start);
+        bool valid = m_pQuads && m_pIndices && m_pBuffersVBO[0] && m_pBuffersVBO[1] && start + n <= m_uCapacity;
+        auto known = s_atlases.find(this);
+        if (!valid || (n < kMinQuads && known == s_atlases.end())) return CCTextureAtlas::drawNumberOfQuads(n, start);
 
-        bool large = n >= kMinQuads;
-        if (cullEnabled() && large && s_batch.atlas == this) {
-            count(&Stats::quads, n);
-            auto& state = s_atlases[this];
-            if (auto kept = visibleQuads(n, start, state)) {
-                count(&Stats::skipped, n - *kept);
-                if (*kept == 0) return; // 정점은 dirty로 남겨 두었다가 보일 때 올린다
-                Probe probe(s_stream);
-                this->upload(n, start, streamEnabled() && m_bDirty && mayStream(this->bufferSize()));
-                uploadIndices(m_pBuffersVBO[1], s_indices.data(), *kept);
-                state.compact = true;
-                // 원본이 바인딩과 그리기를 그대로 하되, 추린 인덱스를 처음부터 읽게 한다
-                auto original = std::exchange(m_pIndices, s_indices.data());
-                CCTextureAtlas::drawNumberOfQuads(static_cast<unsigned int>(*kept), 0);
-                m_pIndices = original;
-                return;
-            }
+        auto& state = known != s_atlases.end() ? known->second : s_atlases[this];
+        AtlasView view {
+            reinterpret_cast<cull::Quad const*>(m_pQuads), m_pIndices, m_pBuffersVBO[0], m_pBuffersVBO[1],
+            m_uTotalQuads, m_uCapacity, m_bDirty,
+        };
+        if (s_crashStage >= AllOff) {
+            s_uploader.restore(state, view);
+            m_bDirty = view.dirty;
+            return CCTextureAtlas::drawNumberOfQuads(n, start);
         }
-        // 추린 인덱스가 남아 있으면 원래대로 되돌린 뒤 그린다
-        if (cullEnabled()) {
-            if (auto it = s_atlases.find(this); it != s_atlases.end() && it->second.compact) {
-                uploadIndices(m_pBuffersVBO[1], m_pIndices, m_uCapacity);
-                it->second.compact = false;
-            }
-        }
-        if (!streamEnabled() || !large || !m_bDirty) return CCTextureAtlas::drawNumberOfQuads(n, start);
+
         Probe probe(s_stream);
-        if (mayStream(this->bufferSize())) this->upload(n, start, true);
-        CCTextureAtlas::drawNumberOfQuads(n, start);
+        std::optional<cull::Frustum> frustum;
+        DrawOptions options;
+        if (cullEnabled() && s_batch.atlas == this && n >= kMinQuads) {
+            options.frustum = &frustum.emplace(currentFrustum());
+            options.blend = s_batch.blend;
+        }
+        options.skipUnchanged = streamEnabled();
+        options.stream = streamEnabled() && s_stream.active();
+        auto plan = s_uploader.prepare(state, view, n, start, options);
+        m_bDirty = view.dirty;
+        if (plan.count == 0) return;
+        auto original = m_pIndices;
+        // 원본은 인덱스 버퍼를 쓰지만, 기기에 따라 이 배열을 직접 읽을 수도 있으므로 같은 내용을 가리키게 한다
+        if (plan.indices) m_pIndices = const_cast<GLushort*>(plan.indices);
+        CCTextureAtlas::drawNumberOfQuads(static_cast<unsigned int>(plan.count), static_cast<unsigned int>(plan.start));
+        m_pIndices = original;
     }
 };
 
@@ -284,11 +229,13 @@ class $modify(OptBatchNode, CCSpriteBatchNode) {
     // 원본 draw는 자식마다 updateTransform을 부른 뒤 아틀라스를 그린다. 자식끼리는 서로 다른 스프라이트와 서로 다른
     // 쿼드만 쓰므로 같은 함수를 여러 스레드에서 부르고, 원본은 자식이 없는 것처럼 보고 그리기만 하게 한다.
     void drawMulticore(ccArray* kids) {
-        Probe probe(s_multicore);
-        if (!s_multicore.active()) return CCSpriteBatchNode::draw();
+        auto& tuner = s_multicore[kids->num >= kLargeBatch];
+        Probe probe(tuner);
+        if (!tuner.active()) return CCSpriteBatchNode::draw();
 
         s_crashFlag.set(CrashFlag::Inside);
-        pool().parallelFor(kids->num, kGrain, [kids](std::size_t begin, std::size_t end) {
+        // 한 조각이 너무 작으면 나누는 비용이, 너무 크면 느린 코어를 기다리는 시간이 커진다
+        pool().parallelFor(kids->num, std::clamp<std::size_t>(kids->num / 12, 48, 192), [kids](std::size_t begin, std::size_t end) {
             for (auto i = begin; i < end; ++i) static_cast<CCNode*>(kids->arr[i])->updateTransform();
         });
         s_crashFlag.set(CrashFlag::Idle);
@@ -349,16 +296,32 @@ class $modify(OptSprite, CCSprite) {
 class $modify(OptParticles, CCParticleSystemQuad) {
     static void onModify(auto& self) {
         expectHooks(self, { "cocos2d::CCParticleSystemQuad::postStep" }, streamEnabled());
+        expectHooks(self, { "cocos2d::CCParticleSystemQuad::draw" }, cullEnabled());
+    }
+
+    // 파티클 묶음은 하나하나가 드로우콜이다. 모두 화면 밖이거나 투명하면 부르지 않는다.
+    void draw() {
+        bool known = s_crashStage < AllOff && m_pQuads && m_uParticleIdx && m_uParticleIdx <= m_uTotalParticles
+            && usesDefaultShader(this);
+        if (known) {
+            auto quads = reinterpret_cast<cull::Quad const*>(m_pQuads);
+            auto blend = cull::blendOf(m_tBlendFunc.src, m_tBlendFunc.dst);
+            if (!cull::anyVisible(quads, m_uParticleIdx, currentFrustum(), blend)) {
+                count(&Stats::sprites, 1);
+                return;
+            }
+        }
+        CCParticleSystemQuad::draw();
     }
 
     // 파티클도 매 프레임 같은 버퍼를 덮어쓰므로 같은 이유로 새 저장소를 먼저 받는다
     void postStep() {
         auto capacity = std::max(m_uTotalParticles, m_uAllocatedParticles);
-        if (m_pBuffersVBO[0] && m_uTotalParticles && mayStream(sizeof(m_pQuads[0]) * capacity)) {
+        auto bytes = sizeof(m_pQuads[0]) * capacity;
+        if (s_stream.active() && s_crashStage < AllOff && m_pBuffersVBO[0] && bytes && bytes <= s_uploader.budget) {
+            s_uploader.budget -= bytes;
             glBindBuffer(GL_ARRAY_BUFFER, m_pBuffersVBO[0]);
-            glBufferData(
-                GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(m_pQuads[0]) * capacity), nullptr, GL_STREAM_DRAW
-            );
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_DRAW);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
         }
         CCParticleSystemQuad::postStep();
@@ -462,21 +425,32 @@ namespace gro::opt {
 
     void onLevelLoaded() {
         s_stream.restart();
-        s_multicore.restart();
+        for (auto& tuner : s_multicore) tuner.restart();
+        for (auto& [atlas, state] : s_atlases) state.freeCopy();
         s_total = {};
     }
 
     void endFrame() {
         s_defaultShader = nullptr;
-        s_streamed = 0;
+        s_uploader.budget = kStreamBudget;
         count(&Stats::frames, 1);
+        auto saved = std::exchange(s_uploader.saved, {});
+        count(&Stats::quads, saved.quads);
+        count(&Stats::skipped, saved.hidden);
+        count(&Stats::sent, saved.sentBytes);
+        count(&Stats::unchanged, saved.unchangedBytes);
         static bool s_inLevel = false;
         if (bool inLevel = PlayLayer::get() != nullptr; inLevel != s_inLevel) {
             s_inLevel = inLevel;
             s_levelFlag.set(inLevel ? CrashFlag::Inside : CrashFlag::Idle);
         }
-        if (streamEnabled()) s_stream.endFrame(!s_multicore.probing());
-        if (multicoreEnabled() && s_multicoreBlocked.empty()) s_multicore.endFrame(!s_stream.probing());
+        auto& [small, large] = s_multicore;
+        bool multicore = multicoreEnabled() && s_multicoreBlocked.empty();
+        if (streamEnabled()) s_stream.endFrame(!small.probing() && !large.probing());
+        if (multicore) {
+            large.endFrame(!s_stream.probing() && !small.probing());
+            small.endFrame(!s_stream.probing() && !large.probing());
+        }
     }
 
     void reportWork([[maybe_unused]] double cpuMs) {
@@ -516,7 +490,11 @@ namespace gro::opt {
         cull["skipped_sprites"] = static_cast<double>(s_total.sprites) / n;
         out["skip_invisible"] = cull;
         out["stream_upload"] = tuned(streamEnabled(), s_stream);
-        out["multicore_sprites"] = tuned(multicoreEnabled(), s_multicore);
+        out["uploaded_kb"] = static_cast<double>(s_total.sent) / 1024 / n;
+        out["unchanged_kb"] = static_cast<double>(s_total.unchanged) / 1024 / n;
+        out["multicore_sprites"] = matjson::Value::object();
+        out["multicore_sprites"]["small"] = tuned(multicoreEnabled(), s_multicore[0]);
+        out["multicore_sprites"]["large"] = tuned(multicoreEnabled(), s_multicore[1]);
         out["multicore_sprites"]["blocked"] = s_multicoreBlocked;
         auto sort = matjson::Value::object();
         sort["enabled"] = sortEnabled();
@@ -544,14 +522,21 @@ namespace gro::opt {
         std::string out;
         if (cullEnabled()) {
             out += fmt::format(
-                "skipped {:.0f} of {:.0f} batch quads, {:.0f} sprites\n", static_cast<double>(w.skipped) / n,
+                "skipped {:.0f} of {:.0f} batch quads, {:.0f} sprites/particles\n", static_cast<double>(w.skipped) / n,
                 static_cast<double>(w.quads) / n, static_cast<double>(w.sprites) / n
             );
         }
-        out += fmt::format("uploads {}\n", state(streamEnabled(), s_stream));
         out += fmt::format(
-            "multi-core {}\n", s_multicoreBlocked.empty() ? state(multicoreEnabled(), s_multicore) : s_multicoreBlocked
+            "sent {:.0f} KB, unchanged {:.0f} KB | new buffers {}\n", static_cast<double>(w.sent) / 1024 / n,
+            static_cast<double>(w.unchanged) / 1024 / n, state(streamEnabled(), s_stream)
         );
+        if (!s_multicoreBlocked.empty()) out += fmt::format("multi-core {}\n", s_multicoreBlocked);
+        else {
+            out += fmt::format(
+                "multi-core: small {} | large {}\n", state(multicoreEnabled(), s_multicore[0]),
+                state(multicoreEnabled(), s_multicore[1])
+            );
+        }
         if (s_crashStage != AllOn) {
             out += s_crashStage >= AllOff ? "drawing changes are off after a crash\n" : "safe mode after a crash\n";
         }
