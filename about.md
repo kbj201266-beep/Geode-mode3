@@ -5,7 +5,7 @@ Makes heavy levels cheaper to draw without changing how they look:
 - Skips sprites that are fully transparent, hidden or outside the screen
 - Updates large sprite batches on several CPU cores
 - Sorts layers faster when many objects appear at once
-- Does not send sprite data again when it did not change
+- Does not send sprite data again when it did not change, or particles that are not visible
 - Avoids waiting for the GPU when sprites and particles change
 - Keeps the game on the fast CPU cores (Android)
 
