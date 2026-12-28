@@ -1,0 +1,111 @@
+# Render Optimizer
+
+Geometry Dash 2.2091 (Windows 64비트, 안드로이드 32/64비트) / Geode v6.2.0용 모드입니다.
+스프라이트 전송 비용을 줄이는 최적화와, 효과를 직접 확인할 수 있는 프로파일러·벤치마크가 들어 있습니다.
+물리, 판정, 입력, TPS는 바꾸지 않습니다.
+
+> **현재 상태:** 게임에서 실행해 본 적이 없습니다. FPS가 몇 배 오르는지 아직 측정값이 없으며,
+> 여기 있는 최적화만으로 4배가 될 것이라고 볼 근거도 없습니다.
+
+## 최적화
+
+| 설정 | 하는 일 | 기본값 |
+|---|---|---|
+| `Streamed Uploads` | 바뀐 쿼드를 새 버퍼에 써서 GPU가 이전 버퍼를 다 쓸 때까지 CPU가 기다리지 않게 함 | 켬 |
+| `Parallel Transforms` | 스프라이트 1024개 이상인 배치의 원본 `updateTransform`을 여러 코어에서 미리 실행 | 끔 |
+| `Performance Hint` | 안드로이드 13 이상에서 프레임당 CPU 시간을 시스템에 알려 클럭을 맞추게 함 | 켬 |
+
+- 앞의 두 가지는 레벨에 들어갈 때마다 켠 프레임과 끈 프레임을 번갈아 재고, **3% 이상 빠를 때만** 사용합니다.
+  결과는 화면 표시와 벤치마크 JSON의 `optimizations`에 나옵니다.
+- `Parallel Transforms`는 게임 코드를 메인 스레드 밖에서 부릅니다. 스프라이트를 바꾸는 다른 모드와 함께 쓰면
+  크래시가 날 수 있어 기본으로 꺼 두었습니다.
+- `Enable Optimizations`를 끄고 재시작하면 최적화 훅이 아예 설치되지 않습니다. 문제가 생겼을 때의 안전 모드이자 비교용 원본입니다.
+
+## 빌드
+
+필요한 것: Geode SDK **v6.2.0**(v5는 GD 2.2081 전용이라 쓸 수 없음), Geode CLI, CMake 3.25 이상.
+Windows는 Visual Studio 2022, 안드로이드는 Android NDK가 필요합니다. Geode v6이 C++23을 요구합니다.
+
+```bat
+geode sdk install
+geode sdk update 6.2.0
+
+:: Windows
+geode sdk install-binaries --version 6.2.0
+geode build
+
+:: 안드로이드 (ANDROID_NDK_ROOT를 NDK 경로로 설정)
+geode sdk install-binaries --platform android64 --version 6.2.0
+geode build --platform android64
+```
+
+바인딩에 대상 함수가 있는지 다시 확인하려면:
+
+```
+python tools/verify_hooks.py <bindings 저장소> <geode SDK 저장소>
+```
+
+## 벤치마크
+
+조작
+| | Windows | 안드로이드 |
+|---|---|---|
+| 측정 시작/중지 | F9 | 일시정지 메뉴의 `Bench` |
+| 화면 표시 | F8 | 일시정지 메뉴의 `Stats` |
+
+원본과 비교하려면 `Enable Optimizations`를 끄고 재시작해 한 번, 켜고 재시작해 한 번 같은 구간을 잽니다.
+JSON의 `renderer`가 `vanilla`와 `optimized`로 구분됩니다.
+
+안드로이드는 화면 주사율보다 빠르게 그릴 수 없으므로 FPS 배수 대신 **`summary.cpu_ms`**(프레임당 CPU 시간)를 비교하세요.
+같은 이유로 안드로이드 결과의 `comparable`은 항상 `false`입니다.
+
+준비 (Windows)
+1. 게임 설정에서 **수직 동기화를 끄고** FPS 제한을 최대로 올립니다. 그래픽 드라이버의 수직 동기화도 끕니다.
+2. 모드 설정의 `Profile Mode`를 끄고 게임을 다시 시작합니다.
+3. 해상도, 텍스처 품질, 저사양 모드(LDM), 다른 모드 구성을 원본과 모드 측정에서 똑같이 맞춥니다.
+
+측정
+1. 레벨에 들어가 측정을 시작합니다. 레벨이 재시작되고, 재시작 후 `Segment Start`초부터 `Segment Length`초 동안 기록합니다.
+   구간은 벽시계가 아니라 **레벨 시간** 기준이라 FPS가 달라도 같은 장면을 잽니다.
+2. 유효한 실행이 `Runs`번 모이면 끝납니다. 중간에 멈추려면 같은 키나 버튼을 다시 누릅니다.
+3. 구간 안에서 죽거나 일시정지한 실행은 무효로 표시되고 요약에서 빠집니다. 이 모드는 판정을 건드리지 않으므로
+   무적 기능이 없습니다. 어려운 레벨은 시작 위치, 오토 구간, 또는 별도의 노클립 모드를 양쪽에 똑같이 쓰세요.
+
+결과는 모드 저장 폴더의 `bench/날짜-시각.json`(요약)과 `.csv`(프레임별 시간)에 저장됩니다.
+
+| 항목 | 정의 |
+|---|---|
+| `avg_fps` | 프레임 수 / 전체 시간 |
+| `low_1pct_fps` | 가장 느린 1% 프레임의 평균 시간의 역수 |
+| `swap_ms` | 화면 교체에 쓴 시간. GPU나 수직 동기화를 기다린 시간이 포함됨. 안드로이드에서는 `drawScene`과 다음 `drawScene` 사이의 시간 |
+| `cpu_ms` | 프레임 시간 − `swap_ms`. 드라이버가 다른 GL 호출에서 기다렸다면 그 시간도 포함됨 |
+| `comparable` | 수직 동기화, FPS 제한, 3회 미만, 프로파일 모드 등 비교를 망치는 조건이 없으면 `true` |
+
+`comparable`이 `false`인 결과는 원본 대비 배수를 계산하는 데 쓰지 마세요. 이유는 `warnings`에 있습니다.
+
+## 프로파일
+
+`Profile Mode`를 켜고 게임을 다시 시작한 뒤 화면 표시를 켜거나 측정합니다.
+함수 타이머가 게임을 느리게 하므로 여기서 나온 FPS는 비교에 쓰지 않습니다.
+
+- `exclusive_ms`: 측정 중인 다른 함수를 뺀 순수 시간. **병목은 이 값이 큰 순서로 봅니다.**
+- `gpu_span_ms`: GPU가 프레임의 첫 명령부터 마지막 명령까지 쓴 시간. CPU를 기다리며 쉰 시간이 들어 있어 실제 작업량의 상한입니다.
+- `gpu_lag_ms`: CPU가 마지막 명령을 낸 뒤 GPU가 끝낼 때까지의 시간. 프레임 시간의 25% 미만이면 `CPU`, 75%를 넘으면 `GPU` 병목으로 표시합니다.
+- `quads`: 프레임당 배치로 그린 스프라이트 수. 화면에 보이는 양을 가늠하는 값입니다.
+- `draw_calls`: `libcocos2d.dll`과 `GeometryDash.exe`가 부른 glDrawElements/glDrawArrays 수. Windows에서만 셉니다. 셀 수 없으면 항목이 빠지고 이유가 `gl_counters`에 남습니다.
+
+## 소스
+
+| 파일 | 역할 |
+|---|---|
+| `src/Optimizer.*` | 최적화 훅과 안드로이드 성능 힌트 |
+| `src/AbTuner.hpp`, `src/WorkerPool.hpp` | 켬/끔 자동 비교, 스레드 풀 (`tests/test_core.cpp`로 검증) |
+| `src/Hooks.cpp` | 측정용 후킹. 원본을 그대로 호출하고 시간만 잰다 |
+| `src/Session.*` | 프레임 집계, 반복 측정, 결과 저장, 화면 표시 |
+| `src/Profiler.hpp`, `src/FrameStats.hpp` | 계층형 타이머, 통계 (`tests/test_core.cpp`로 검증) |
+| `src/GLCounters.*`, `src/GpuTimer.hpp` | 드로우콜·업로드 계수, GPU 타임스탬프 |
+
+## Bismuth
+
+[Bismuth](https://github.com/iliasHDZ/Bismuth)의 라이선스는 GPLv3에 "AI로 수정한 경우 바이너리를 배포할 수 없다"는 조항이 더해진 것입니다.
+이 프로젝트는 공개된 설명 문서만 참고했으며 Bismuth의 소스나 셰이더를 복사하지 않습니다.

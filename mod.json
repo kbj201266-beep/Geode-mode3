@@ -1,0 +1,112 @@
+{
+	"geode": "6.2.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091"
+	},
+	"id": "gdro.render-optimizer",
+	"name": "Render Optimizer",
+	"version": "v0.3.0",
+	"developer": "GDRO",
+	"description": "Faster sprite uploads with a built-in profiler and benchmark",
+	"tags": [
+		"performance",
+		"utility"
+	],
+	"settings": {
+		"opt-title": {
+			"type": "title",
+			"name": "Optimizations"
+		},
+		"optimize": {
+			"type": "bool",
+			"name": "Enable Optimizations",
+			"description": "Turn this off to play or benchmark the <cy>original</c> renderer. No optimization hooks are installed while it is off.",
+			"default": true,
+			"requires-restart": true
+		},
+		"opt-stream": {
+			"type": "bool",
+			"name": "Streamed Uploads",
+			"description": "Avoids waiting for the GPU when sprite data changes. Measured in each level and only used where it is faster.",
+			"default": true,
+			"requires-restart": true,
+			"enable-if": "optimize"
+		},
+		"opt-parallel": {
+			"type": "bool",
+			"name": "Parallel Transforms (Experimental)",
+			"description": "Updates large sprite batches on several CPU cores. Only used where it is faster. <cr>May crash</c> together with mods that change sprites.",
+			"default": false,
+			"requires-restart": true,
+			"enable-if": "optimize"
+		},
+		"opt-perf-hint": {
+			"type": "bool",
+			"name": "Performance Hint",
+			"description": "Tells Android 13 and newer how long each frame takes so it can pick a suitable CPU speed.",
+			"default": true,
+			"requires-restart": true,
+			"enable-if": "optimize",
+			"platforms": [
+				"android"
+			]
+		},
+		"bench-title": {
+			"type": "title",
+			"name": "Benchmark"
+		},
+		"benchmark-key": {
+			"type": "keybind",
+			"name": "Start / Stop Benchmark",
+			"default": "F9",
+			"category": "gameplay",
+			"platforms": [
+				"win"
+			]
+		},
+		"bench-start": {
+			"type": "float",
+			"name": "Segment Start (s)",
+			"description": "Level time after a reset at which recording starts.",
+			"default": 2,
+			"min": 0,
+			"max": 600
+		},
+		"bench-length": {
+			"type": "float",
+			"name": "Segment Length (s)",
+			"description": "Level time covered by each run.",
+			"default": 20,
+			"min": 1,
+			"max": 600
+		},
+		"bench-runs": {
+			"type": "int",
+			"name": "Runs",
+			"description": "Number of valid runs to record. Use at least 3.",
+			"default": 3,
+			"min": 1,
+			"max": 20
+		},
+		"profile-title": {
+			"type": "title",
+			"name": "Profiler"
+		},
+		"profile-mode": {
+			"type": "bool",
+			"name": "Profile Mode",
+			"description": "Installs per-function timers, GL counters and GPU timers. This slows the game down, so do <cr>not</c> compare FPS between runs recorded in this mode.",
+			"default": false,
+			"requires-restart": true
+		},
+		"overlay-key": {
+			"type": "keybind",
+			"name": "Toggle Overlay",
+			"default": "F8",
+			"platforms": [
+				"win"
+			]
+		}
+	}
+}
