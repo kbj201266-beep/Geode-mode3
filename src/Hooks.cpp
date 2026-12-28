@@ -1,6 +1,7 @@
 // 측정용 훅. tools/hooks.txt 의 함수만 후킹한다. 모든 훅은 원본을 그대로 부르며 인자와 반환값을 바꾸지 않는다.
 // 목록을 고치면 tools/verify_hooks.py 로 다시 확인할 것.
 
+#include "CpuReport.hpp"
 #include "Optimizer.hpp"
 #include "Session.hpp"
 
@@ -100,6 +101,7 @@ class $modify(BasePlayLayer, PlayLayer) {
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
         opt::onLevelLoaded();
+        cpu::onLevelLoaded();
         log::info("Level loaded: {} objects", m_objects ? m_objects->count() : 0);
     }
     void resetLevel() {

@@ -13,33 +13,57 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace gro::android {
-    // 가장 느린 코어 묶음을 뺀 나머지. 모두 같은 속도이거나 읽을 수 없으면 비어 있다.
-    inline std::vector<int> const& fastCores() {
-        static auto const cores = [] {
-            std::vector<std::pair<int, long>> all;
-            long slowest = 0;
+    // 파일의 첫 줄. 읽을 수 없으면 비어 있다.
+    inline std::string readLine(std::string const& path) {
+        char text[256] = "";
+        if (auto file = std::fopen(path.c_str(), "re")) {
+            if (!std::fgets(text, sizeof(text), file)) text[0] = 0;
+            std::fclose(file);
+        }
+        std::string out = text;
+        if (out.ends_with('\n')) out.pop_back();
+        return out;
+    }
+
+    // 코어 정보. 예: coreInfo(7, "cpufreq/scaling_cur_freq")
+    inline std::string coreInfo(int core, std::string const& name) {
+        return readLine("/sys/devices/system/cpu/cpu" + std::to_string(core) + "/" + name);
+    }
+    inline long coreNumber(int core, std::string const& name) { return std::atol(coreInfo(core, name).c_str()); }
+
+    struct Core {
+        int id;
+        long maxKhz;
+    };
+    inline std::vector<Core> const& cores() {
+        static auto const list = [] {
+            std::vector<Core> out;
             for (int i = 0; i < CPU_SETSIZE && i < 32; ++i) {
-                auto path = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
-                auto file = std::fopen(path.c_str(), "re");
-                if (!file) continue;
-                long khz = 0;
-                if (std::fscanf(file, "%ld", &khz) == 1 && khz > 0) {
-                    slowest = all.empty() ? khz : std::min(slowest, khz);
-                    all.emplace_back(i, khz);
-                }
-                std::fclose(file);
-            }
-            std::vector<int> out;
-            for (auto [cpu, khz] : all) {
-                if (khz > slowest) out.push_back(cpu);
+                if (long khz = coreNumber(i, "cpufreq/cpuinfo_max_freq"); khz > 0) out.push_back({ i, khz });
             }
             return out;
         }();
-        return cores;
+        return list;
+    }
+
+    // 가장 느린 코어 묶음을 뺀 나머지. 모두 같은 속도이거나 읽을 수 없으면 비어 있다.
+    inline std::vector<int> const& fastCores() {
+        static auto const fast = [] {
+            std::vector<int> out;
+            auto const& all = cores();
+            if (all.empty()) return out;
+            long slowest = std::ranges::min(all, {}, &Core::maxKhz).maxKhz;
+            for (auto [id, khz] : all) {
+                if (khz > slowest) out.push_back(id);
+            }
+            return out;
+        }();
+        return fast;
     }
 
     // 지금 스레드를 화면 그리기용 우선순위로 올리고 느린 코어로 밀려나지 않게 한다

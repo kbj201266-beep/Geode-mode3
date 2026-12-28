@@ -6,7 +6,7 @@
 	},
 	"id": "gdro.render-optimizer",
 	"name": "Render Optimizer",
-	"version": "v0.7.0",
+	"version": "v0.8.0",
 	"developer": "GDRO",
 	"description": "Skips invisible sprites, uses more CPU cores and includes a profiler and benchmark",
 	"tags": [

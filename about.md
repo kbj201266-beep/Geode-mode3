@@ -18,6 +18,6 @@ It also includes a profiler and a repeatable benchmark so you can check the effe
 Physics, hitboxes, input and TPS are not changed. Multi-core updates and streamed uploads are measured in every level and only used where they are faster.
 
 - **Windows:** press F9 to benchmark, F8 for stats
-- **Android:** use the Bench and Stats buttons in the pause menu
+- **Android:** use the Bench and Stats buttons in the pause menu. While Stats is on, the mod also finds out which game functions use the most CPU time and saves a report to `Download/render-optimizer-report.txt` when you pause. It lists your phone model, installed mods and parts of the game's code, and is never sent anywhere.
 
 To play with the original renderer, turn off **Enable Optimizations** and restart the game.

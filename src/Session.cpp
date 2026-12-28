@@ -1,5 +1,6 @@
 #include "Session.hpp"
 
+#include "CpuReport.hpp"
 #include "Optimizer.hpp"
 #include "Quality.hpp"
 
@@ -156,7 +157,10 @@ namespace gro {
         double frameMs = std::chrono::duration<double, std::milli>(now - m_lastPresent).count();
         bool first = m_lastPresent == Clock::time_point {};
         m_lastPresent = now;
-        if (!first) opt::reportWork(frameMs - swapMs);
+        if (!first) {
+            opt::reportWork(frameMs - swapMs);
+            cpu::onFrame(frameMs, frameMs - swapMs);
+        }
 
         ScopeTable scopes {};
         std::uint64_t quads = 0;
@@ -272,14 +276,17 @@ namespace gro {
         if (m_state == State::Recording || m_state == State::Seek) endRun("died", false);
     }
     void Session::onPause() {
+        cpu::saveReport();
         if (m_state == State::Recording || m_state == State::Seek) endRun("paused", false);
     }
     void Session::onLevelComplete() {
+        cpu::saveReport();
         // 구간이 레벨 끝을 넘으면 매 실행이 같은 지점(클리어)에서 끝나므로 유효하다.
         if (m_state == State::Recording) endRun("level_complete", true);
         else if (m_state == State::Seek) endRun("level_complete_before_segment", false);
     }
     void Session::onQuit() {
+        cpu::saveReport();
         if (m_state != State::Idle) stop("level closed");
     }
 
@@ -429,6 +436,7 @@ namespace gro {
         if (m_label) m_label->removeFromParent();
         m_label = nullptr;
         m_live = {};
+        cpu::setActive(m_overlay);
         if (!m_overlay) return;
         m_label = CCLabelBMFont::create("...", "chatFont.fnt");
         m_label->setAnchorPoint({ 0, 1 });
@@ -447,6 +455,7 @@ namespace gro {
             "{:.0f} FPS | frame {:.1f} ms | cpu {:.1f} | wait {:.1f} -> {}\n", 1000 / frame, frame, cpu,
             m_live.swapMs / n, verdict
         );
+        text += cpu::summary();
         if (opt::anyEnabled()) text += opt::summary();
         else text += "optimizations are off\n";
         text += quality::summary();
@@ -478,7 +487,8 @@ namespace gro {
             }
         }
         m_label->setString(text.c_str());
-        m_label->setPosition({ 4, CCDirector::get()->getWinSize().height - 4 });
+        // 왼쪽 위 구석은 다른 모드가 FPS를 적는 자리라서 한 줄 비워 둔다
+        m_label->setPosition({ 4, CCDirector::get()->getWinSize().height - 16 });
         m_live = {};
     }
 }
